@@ -33,7 +33,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	type AgentCompletion,
@@ -54,6 +54,7 @@ import { type AgentMessage, formatFrom } from "./protocol.js";
 import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
+import { readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
 import { createSubtreeDisplay } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
 import { atId, sendView, spawnView, stopView } from "./views.js";
@@ -101,44 +102,35 @@ const MAX_DEPTH = readDepth(process.env.PI_SUBAGENT_MAX_DEPTH, 1);
  *  line, short enough that a lost report arrives in the same breath. */
 const REDELIVERY_DELAY_MS = 500;
 
-/** TUI-only status widget (created lazily, tui mode only) — a VIEW of the
- *  live tree below, never a source of lifecycle truth. */
-let widget: AgentWidget | null = null;
-
-/** Who is alive and under whom — the drain rule's only source of truth.
- *  Extension scope, mode-independent: sub-agents run in rpc mode with no
- *  widget at all, and they still must know their own subtree is busy. */
-const liveTree = createLiveTree();
+/** How long a detached state waits for its successor before giving up on it.
+ *  A reload normally adopts within milliseconds, but a reload can also install
+ *  packages first — and if the new version no longer ships pi-subagent, nobody
+ *  is coming. Agents left running past that point are unreachable: alive,
+ *  burning tokens, unreadable from any session, so they stop. Generous on
+ *  purpose: the failure it prevents is a leak, not a stall. */
+const ORPHAN_GRACE_MS = 120_000;
 
 /**
- * Queued-report lines above the editor (created lazily, tui mode only) — the
- * completion reports pi has not handed to the model yet. Same lazy doctrine as
- * the widget: created on first use, because a notification can fire long after
- * the tool call that spawned the agent returned.
+ * The widget, the queued lines and the child→parent UI handle live on the
+ * shared state rather than in module bindings — `/reload` re-imports this
+ * module while the objects themselves keep running (state.ts has the why).
+ * Same lazy doctrine as before: created on first use, tui mode only.
  */
-let pending: PendingReports | null = null;
-
 function ensurePending(ctx: { mode: string; ui: unknown }): void {
-	if (pending || ctx.mode !== "tui") return;
+	const s = shared();
+	if (s.pending || ctx.mode !== "tui") return;
 	// biome-ignore lint/suspicious/noExplicitAny: ExtensionUIContext shape from pi
-	pending = new PendingReports(ctx.ui as any);
+	s.pending = new PendingReports(ctx.ui as any);
 }
-
-/**
- * Lazily-captured UI handle for the child→parent channel (extension_ui_request /
- * setStatus under the reserved key). Tool executes refresh it every call —
- * a sub-agent that spawned children has run its own execute first, so the
- * ref is always warm before any inbound @parent message needs to go up.
- */
-let uiRef: { setStatus(key: string, text: string | undefined): void } | undefined;
 
 function ensureWidget(ctx: { mode: string; ui: unknown }): AgentWidget | null {
 	captureUi(ctx);
-	if (widget) return widget;
+	const s = shared();
+	if (s.widget) return s.widget;
 	if (ctx.mode !== "tui") return null;
 	// biome-ignore lint/suspicious/noExplicitAny: ExtensionUIContext shape from pi
-	widget = new AgentWidget(ctx.ui as any);
-	return widget;
+	s.widget = new AgentWidget(ctx.ui as any);
+	return s.widget;
 }
 
 /**
@@ -149,7 +141,7 @@ function ensureWidget(ctx: { mode: string; ui: unknown }): AgentWidget | null {
  * is always warm before any inbound @parent message needs to go up.
  */
 function captureUi(ctx: { mode: string; ui: unknown }): void {
-	uiRef = ctx.ui as { setStatus(key: string, text: string | undefined): void };
+	shared().ui = ctx.ui as StatusSink;
 }
 
 /**
@@ -161,17 +153,18 @@ function captureUi(ctx: { mode: string; ui: unknown }): void {
  * and would otherwise never forget a dead child, waiting on it forever.
  */
 function widgetSurface(): WidgetSurface {
-	const w = widget;
+	const s = shared();
+	const w = s.widget;
 	return {
 		add: (agent, status) => {
-			liveTree.add(agent.agentId, MY_AGENT_ID);
+			s.liveTree.add(agent.agentId, MY_AGENT_ID);
 			w?.add(agent as AgentProcess, status);
 		},
 		// A dead agent's whole subtree is dead: the processes die with it and
 		// never report their own removal, so row cleanup follows the same
 		// cascade the live tree just computed.
 		remove: (agentId, result) => {
-			const ids = liveTree.remove(agentId);
+			const ids = s.liveTree.remove(agentId);
 			if (!w) return;
 			for (const id of ids) w.remove(id, id === agentId ? result : "stopped");
 		},
@@ -193,7 +186,7 @@ function createTreeTelemetry(hasParent: boolean) {
 	/** Ids reported as added — guards activity/remove so unknown ids never
 	 *  emit telemetry. */
 	const tracked = new Set<string>();
-	const report = (event: AgentTreeEvent) => uiRef?.setStatus(TREE_STATUS_KEY, JSON.stringify(event));
+	const report = (event: AgentTreeEvent) => shared().ui?.setStatus(TREE_STATUS_KEY, JSON.stringify(event));
 	return {
 		report,
 		add(agent: { agentId: string; label: string; startedAt: number }, status: "running" | "idle"): void {
@@ -355,7 +348,7 @@ async function handleMessage(
 			if (outbound) {
 				// I am addressing my own parent — point-to-point up; the parent's
 				// extension injects it into its LLM session.
-				uiRef?.setStatus(MSG_STATUS_KEY, JSON.stringify(d.message));
+				shared().ui?.setStatus(MSG_STATUS_KEY, JSON.stringify(d.message));
 				return { ok: true, verb: "delivered" };
 			}
 			// My child addressed "@parent" (= me): inject into my session.
@@ -380,6 +373,83 @@ async function handleMessage(
 	}
 }
 
+/**
+ * Hand a completion notification to pi and show it as queued until its card
+ * lands. The two are one delivery: pending.ts owns why the gap exists, pi
+ * owns when it closes (message_end).
+ *
+ * Module-independent on purpose: the registry holds this callback across a
+ * reload, so it reads the live handle from the shared state instead of
+ * capturing one (a captured handle throws "extension ctx is stale").
+ */
+function deliverNotification(agent: RegisteredAgent, completion: AgentCompletion): void {
+	const s = shared();
+	if (!s.pi) {
+		// Between a reload's shutdown and its successor: the child finished, no
+		// instance can speak yet. Replay on adoption rather than drop the report.
+		s.deferred.push(() => deliverNotification(agent, completion));
+		return;
+	}
+	s.pending?.add(agent, completion);
+	notifyCompletion(s.pi, agent, completion);
+}
+
+/** Inbound messages (a child addresses @parent, forwards a sibling's message,
+ *  or reports an unroutable target) land here from its rpc event stream and
+ *  re-enter the router on this hop. Same reload rule as deliverNotification. */
+function onChildMessage(msg: AgentMessage): void {
+	const s = shared();
+	if (!s.pi) {
+		s.deferred.push(() => onChildMessage(msg));
+		return;
+	}
+	void handleMessage(s.pi, s.registry, msg, false);
+}
+
+/**
+ * Stop what nobody adopted. Scheduled by the departing instance, cancelled
+ * implicitly by an adopting one (which flips `adopted`).
+ */
+function scheduleOrphanFallback(s: SubagentState): void {
+	setTimeout(() => {
+		if (s.adopted) return;
+		void s.registry.shutdown();
+		s.pending?.dispose();
+	}, ORPHAN_GRACE_MS).unref();
+}
+
+/**
+ * Take over the state a previous instance left behind, or build the first one.
+ * A fresh process always builds; after `/reload` the same process finds the
+ * parked state and only re-points it at this instance.
+ */
+function adoptOrCreate(pi: ExtensionAPI): SubagentState {
+	const parked = readState();
+	if (parked) {
+		parked.pi = pi;
+		return parked;
+	}
+	// Both seams read the state through `shared()` at call time, so they can be
+	// built before the state is parked — nothing runs until an agent acts.
+	const registry = new AgentRegistry({
+		notify: (agent, completion) => deliverNotification(agent, completion),
+		getWidget: () => widgetSurface(),
+		hasParent: HAS_PARENT,
+	});
+	const s: SubagentState = {
+		pi,
+		registry,
+		liveTree: createLiveTree(),
+		widget: null,
+		pending: null,
+		ui: undefined,
+		deferred: [],
+		adopted: true,
+	};
+	writeState(s);
+	return s;
+}
+
 // ─── Default export (pi extension entry) ───────────────────────
 
 export default function (pi: ExtensionAPI) {
@@ -398,31 +468,11 @@ export default function (pi: ExtensionAPI) {
 		return { isError: true };
 	});
 
-	// One registry per session: owns the running-agent bookkeeping, the
-	// completion policy (notify unless user-stopped; cleanup on every path),
-	// and the in-tree routing (direct children only — per-hop O(1)).
-	const registry = new AgentRegistry({
-		notify: (agent, completion) => deliverNotification(agent, completion),
-		getWidget: () => widgetSurface(),
-		hasParent: HAS_PARENT,
-	});
-
-	/**
-	 * Hand a completion notification to pi and show it as queued until its card
-	 * lands. The two are one delivery: pending.ts owns why the gap exists, pi
-	 * owns when it closes (message_end).
-	 */
-	function deliverNotification(agent: RegisteredAgent, completion: AgentCompletion): void {
-		pending?.add(agent, completion);
-		notifyCompletion(pi, agent, completion);
-	}
-
-	// Inbound messages (a child addresses @parent, forwards a sibling's
-	// message, or reports an unroutable target) land here from its rpc event
-	// stream and re-enter the router on this hop.
-	const onChildMessage = (msg: AgentMessage): void => {
-		void handleMessage(pi, registry, msg, false);
-	};
+	// One registry per *process*, not per session: `/reload` re-imports this
+	// module but the agents it tracks keep running, so the successor adopts the
+	// same registry and re-points its seams at itself (registry.rebind).
+	const s = adoptOrCreate(pi);
+	const registry = s.registry;
 
 	// Tree telemetry for this node's own children (up-report) and forwarding
 	// of deeper events. Lives at extension scope: the tracked-set must span
@@ -498,10 +548,10 @@ export default function (pi: ExtensionAPI) {
 				// surface on the root widget. One module owns the decision.
 				const subtree = createSubtreeDisplay({
 					hasParent: HAS_PARENT,
-					live: liveTree,
+					live: s.liveTree,
 					getWidget: () => {
 						ensureWidget(ctx);
-						return widget ?? undefined;
+						return shared().widget ?? undefined;
 					},
 					forward: (event) => tree.report(event),
 				});
@@ -527,7 +577,7 @@ export default function (pi: ExtensionAPI) {
 				const live = createLiveChannels({
 					// getWidget, not widget: the widget is created on first use, so a
 					// captured reference would be null for every update before that.
-					surfaces: { getWidget: () => widget ?? undefined, tree },
+					surfaces: { getWidget: () => shared().widget ?? undefined, tree },
 				});
 
 				const agent = new AgentProcess({
@@ -603,7 +653,7 @@ export default function (pi: ExtensionAPI) {
 									.then((completion) =>
 										finishWhenDrained({
 											agentId: a.agentId,
-											live: liveTree,
+											live: s.liveTree,
 											onHeld: () => registry.markIdle(a.agentId),
 											finish: () => {
 												tree.remove(
@@ -804,7 +854,7 @@ export default function (pi: ExtensionAPI) {
 	// that message event IS the card appearing, so it settles the queued report
 	// line (pending.ts). Until then the line is the only trace of the result.
 	pi.on("message_end", async (event) => {
-		pending?.settle(event.message);
+		shared().pending?.settle(event.message);
 	});
 
 	// A report that never landed gets another chance. pi settles a run only
@@ -820,18 +870,56 @@ export default function (pi: ExtensionAPI) {
 		// this event, and re-sending ahead of that would report the same result
 		// twice. One turn of the event loop is too early; this is not.
 		setTimeout(() => {
-			pending?.undelivered(settledAt, (report) => notifyCompletion(pi, report.agent, report.completion));
+			shared().pending?.undelivered(settledAt, (report) => notifyCompletion(pi, report.agent, report.completion));
 		}, REDELIVERY_DELAY_MS);
+	});
+
+	// ── Reload: keep the agents, hand the state to the successor ─────────
+	//
+	// `/reload` does not restart pi. It fires session_shutdown on the running
+	// extension, invalidates that runner, re-imports this module with an empty
+	// module cache and starts a second instance in the same process
+	// (agent-session.ts reload()). The agents are separate `pi` child
+	// processes whose only tie to us is a stdio pipe, so they live through the
+	// swap exactly as long as something keeps referencing that pipe — which is
+	// why state.ts parks them on globalThis. Here we detach; the successor
+	// adopts on session_start(reason "reload").
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason !== "reload") return;
+		const s = shared();
+		s.adopted = true;
+		s.pi = pi;
+		s.ui = ctx.ui as StatusSink;
+		// The registry kept its agents; only its outward seams pointed at the
+		// instance that is now invalid.
+		s.registry.rebind({
+			notify: (agent, completion) => deliverNotification(agent, completion),
+			getWidget: () => widgetSurface(),
+		});
+		// The surfaces kept their rows; they only need a host that is not stale.
+		const ui = ctx.mode === "tui" ? (ctx.ui as ExtensionUIContext) : undefined;
+		s.widget?.rebind(ui);
+		s.pending?.rebind(ui);
+		// Anything that finished while nobody owned the state goes out now.
+		for (const job of s.deferred.splice(0)) await job();
 	});
 
 	// ── Cleanup on exit ─────────────────────────────────
 	pi.on("session_shutdown", async (event) => {
-		// Quit: the whole process is ending. Reload: pi rebuilds the extension
-		// runtime in the same process — emitSessionShutdownEvent(reason:"reload")
-		// fires on the OLD runner before it is invalidated, so this handler still
-		// owns the registry and can stop its sub-agents cleanly; otherwise a
-		// /reload would leave resident rpc children whose stdin pipe stays open.
-		if (event.reason !== "quit" && event.reason !== "reload") return;
+		// Reload is the one case where the agents outlive this instance: detach
+		// and let the successor adopt (see state.ts). Everything else — quit,
+		// and the session switches new/resume/fork — ends the conversation these
+		// agents belong to, so they stop with it.
+		if (event.reason === "reload") {
+			const s = shared();
+			s.pi = null;
+			s.adopted = false;
+			s.ui = undefined;
+			s.widget?.rebind(undefined);
+			s.pending?.rebind(undefined);
+			scheduleOrphanFallback(s);
+			return;
+		}
 
 		// Every tracked agent is about to die with this process, and the model
 		// is the only party who does not know: its context still says these
@@ -856,6 +944,6 @@ export default function (pi: ExtensionAPI) {
 		// (stdin EOF → rpc shutdown) even if the parent dies first, because
 		// the pipe closes — no tmux, no disk cleanup, no signals.
 		await registry.shutdown();
-		pending?.dispose();
+		shared().pending?.dispose();
 	});
 }

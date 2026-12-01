@@ -28,6 +28,12 @@ export class AgentWidget {
 		this.widget = new StatusWidget(ui, "Agents");
 	}
 
+	/** Hand the rows to another ui after a reload (see StatusWidget.rebind).
+	 *  Undefined detaches: the rows stay, drawing stops. */
+	rebind(ui: ExtensionUIContext | undefined): void {
+		this.widget.rebind(ui);
+	}
+
 	/** Track an agent row. `status` is the row's lifecycle state at
 	 * registration — the caller knows it (background settle = running,
 	 * foreground resident = idle). Never derived from agent.status: at

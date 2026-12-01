@@ -116,7 +116,8 @@ export interface PendingReport {
  * mid-flight takes the widget with it.
  */
 export class PendingReports {
-	private readonly ui: ExtensionUIContext;
+	/** Null while detached between a reload's shutdown and its successor. */
+	private ui: ExtensionUIContext | undefined;
 	/** Insertion-ordered; the key exists so a report can be settled by agent. */
 	private readonly entries = new Map<number, PendingEntry>();
 	private nextId = 1;
@@ -194,21 +195,36 @@ export class PendingReports {
 	/** Session shutdown: the widget goes with the session. */
 	dispose(): void {
 		this.entries.clear();
-		if (this.registered) {
-			this.ui.setWidget(WIDGET_KEY, undefined);
-			this.registered = false;
+		this.releaseWidget();
+	}
+
+	/** Point the queued lines at another ui — same entries, new host.
+	 *  `/reload` invalidates the old ui but not this list: a report queued
+	 *  before the reload is still waiting for its card after it. Undefined
+	 *  detaches (draw nothing) while no instance owns the state. */
+	rebind(ui: ExtensionUIContext | undefined): void {
+		this.releaseWidget();
+		this.ui = ui;
+		this.refresh();
+	}
+
+	private releaseWidget(): void {
+		if (this.registered && this.ui) {
+			try {
+				this.ui.setWidget(WIDGET_KEY, undefined);
+			} catch {
+				// Stale runtime: its widgets went with it.
+			}
 		}
+		this.registered = false;
 		this.tui = undefined;
 	}
 
 	/** Register while lines exist, unregister when the last one lands. */
 	private refresh(): void {
+		if (!this.ui) return;
 		if (this.entries.size === 0) {
-			if (this.registered) {
-				this.ui.setWidget(WIDGET_KEY, undefined);
-				this.registered = false;
-				this.tui = undefined;
-			}
+			this.releaseWidget();
 			return;
 		}
 		if (!this.registered) {

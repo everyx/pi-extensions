@@ -182,7 +182,11 @@ queued → running ──→ completed（通知）
 - **idle 语义**：进程驻留、零 token（rpc 模式命令驱动，无 turn 不调模型）；完成通知带 `idle` 标记；widget 保留 idle 行（可寻址性可见）；可被 agent_stop 杀掉
 - **stop**：stdin EOF 优雅退出，`stoppedByControl` 抑制通知
 - **失败与超限都返回 isError 工具结果**，与 bash 的 `exit N` / `(cancelled)` 对齐
-- **扩展 reload 不留孤儿**：reload 时 pi 在旧扩展 runner 上派发 `session_shutdown(reason="reload")`（旧 handler 仍在活跃状态），扩展统一调 `registry.shutdown()` 优雅停掉本实例的子代理（stdin EOF）；宿主崩溃时子代理经 stdin EOF 自动退出。所有清理都绑定在**各自进程**的事件上，无跨进程共享状态，多 pi 实例互不干扰
+- **扩展 reload 不杀子代理，而是交接**：`/reload` 不重启 pi —— 它在旧 runner 上派发 `session_shutdown(reason="reload")`，作废该 runner，再以空模块缓存重新 import 模块，同进程起第二个实例。子代理是独立的 `pi` 进程，唯一的拴绳是 stdio 管道，所以它们能否活过来只取决于「还有没有人持有那个对象」。因此把 registry / liveTree / widget / pending 停在 `globalThis`（`state.ts`），旧实例只**解绑**（不再画、不再持 pi 句柄），新实例在 `session_start(reason="reload")` 接手并把 outward 缝（`registry.rebind`）重新指向自己。交接窗口内到达的完成报告进 `deferred`，接手时重放——子代理恰好在 reload 期间结束是常态，不是丢报告的理由
+  - **只在 reload 存活**：`quit` 以及会话切换（`new` / `resume` / `fork`）都会结束这些子代理所属的对话，照旧停掉（此前 `new`/`resume`/`fork` 是直接忽略 → 孤儿）
+  - **兜底**：旧实例留下 `ORPHAN_GRACE_MS`（120s）定时器，届时仍无人接手（新版本不再包含本扩展，或模块加载失败）就停掉——那之后它们活着也没人读得到
+  - **代价**：接手过来的是**旧代码**。已在跑的子代理继续按 reload 前的逻辑跑完，新 spawn 的才用新代码——同进程接管的固有属性
+  - 宿主崩溃时子代理仍经 stdin EOF 自动退出；所有清理都绑定在**各自进程**的事件上，多 pi 实例互不干扰
 
 ### 消息模型（点对点投递，路由归 LLM）
 

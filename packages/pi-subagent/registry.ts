@@ -64,8 +64,8 @@ interface AgentRegistryDeps {
 
 export class AgentRegistry {
 	private readonly agents = new Map<string, RegisteredAgent>();
-	private readonly notify: AgentRegistryDeps["notify"];
-	private readonly getWidget: NonNullable<AgentRegistryDeps["getWidget"]>;
+	private notify: AgentRegistryDeps["notify"];
+	private getWidget: NonNullable<AgentRegistryDeps["getWidget"]>;
 	private readonly hasParent: boolean;
 	/** Names handed out this session — re-roll on collision (pool ~200). */
 	private readonly usedNames = new Set<string>();
@@ -74,6 +74,20 @@ export class AgentRegistry {
 		this.notify = deps.notify;
 		this.getWidget = deps.getWidget ?? (() => null);
 		this.hasParent = deps.hasParent ?? false;
+	}
+
+	/**
+	 * Re-point the outgoing seams at a new extension instance.
+	 *
+	 * `/reload` keeps the agents (and this registry, see state.ts) but replaces
+	 * the runtime behind `notify` and `getWidget` — the old handle throws
+	 * "extension ctx is stale". Only the seams move: bookkeeping, names and the
+	 * completion policy are untouched, so a report that lands mid-reload still
+	 * finds its agent.
+	 */
+	rebind(deps: Pick<AgentRegistryDeps, "notify" | "getWidget">): void {
+		this.notify = deps.notify;
+		this.getWidget = deps.getWidget ?? (() => null);
 	}
 
 	/**
