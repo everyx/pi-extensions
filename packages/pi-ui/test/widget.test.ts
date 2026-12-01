@@ -462,3 +462,31 @@ describe("nested rows (indent)", () => {
 		assert.deepEqual(a, b);
 	});
 });
+
+describe("StatusWidget rebind (extension reload)", () => {
+	const ui = (): { setWidget: ExtensionUIContext["setWidget"] } =>
+		({ setWidget: (() => {}) as ExtensionUIContext["setWidget"] }) as never;
+
+	it("hands its rows to the next host instead of rebuilding them", () => {
+		const first = ui();
+		const firstRender = capture(first);
+		const w = new StatusWidget(first as never, "Agents");
+		w.add(item("abe"));
+		w.add(item("zoe"));
+		assert.match(firstRender().join("\n"), /tabe/);
+
+		// Reload: the runtime behind the old ui is invalid, the rows are not.
+		const released: unknown[] = [];
+		first.setWidget = (_key, widget) => void released.push(widget);
+		w.rebind(undefined);
+		assert.deepEqual(released, [undefined], "the dead host's widget is released");
+
+		const second = ui();
+		const secondRender = capture(second);
+		w.rebind(second as never);
+		const lines = secondRender().join("\n");
+		assert.match(lines, /tabe/, "rows survived the swap");
+		assert.match(lines, /tzoe/);
+		assert.match(lines, /done 0\/2|1 running/, "counters survived too");
+	});
+});
