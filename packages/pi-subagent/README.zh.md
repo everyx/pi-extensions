@@ -44,7 +44,7 @@ pi-subagent 与 [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-suba
 | 默认限制 | 无（可选 `timeoutMs`） | graceful turn limits | turn / usage budget |
 | 可观测性 | pi 原生卡片 + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | 嵌套 | opt‑in，有深度上限（默认 1） | opt‑in、有深度上限 | recursion guard |
-| 附加能力 | token 经济、零运行时依赖、reload/崩溃零孤儿 | memory、worktree 隔离、定时任务、跨扩展 RPC、事件总线 | missions/定时、watchdog、worktree、intercom、chain 编排 |
+| 附加能力 | token 经济、零运行时依赖、子代理跨 `/reload` 存活 | memory、worktree 隔离、定时任务、跨扩展 RPC、事件总线 | missions/定时、watchdog、worktree、intercom、chain 编排 |
 | 适合 | 自己掌控组合 | 开箱即用的完整子 agent 系统 | 内置角色 + 工作流编排 |
 
 ## 安装

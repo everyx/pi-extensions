@@ -44,7 +44,7 @@ pi-subagent, [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagen
 | Default limits | None (optional `timeoutMs`) | Graceful turn limits | turn / usage budgets |
 | Observability | pi‑native cards + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | Nesting | Opt‑in, depth cap (default 1) | Opt‑in, depth cap | Recursion guard |
-| Extras | Token economy, minimal runtime deps, no orphans on reload/crash | Memory, worktree isolation, schedule, cross‑extension RPC, event bus | Missions/scheduling, watchdog, worktree, intercom, chain orchestration |
+| Extras | Token economy, minimal runtime deps, agents survive `/reload` | Memory, worktree isolation, schedule, cross‑extension RPC, event bus | Missions/scheduling, watchdog, worktree, intercom, chain orchestration |
 | Best for | Owning your own composition | A turnkey sub‑agent system | Built‑in roles + workflow orchestration |
 
 ## Install
