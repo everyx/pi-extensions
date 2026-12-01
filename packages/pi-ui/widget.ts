@@ -159,7 +159,8 @@ function styleRow(row: WidgetRow, theme: Theme): string {
  * result is not counted.
  */
 export class StatusWidget {
-	private readonly ui: ExtensionUIContext;
+	/** Null while detached between a reload's shutdown and its successor. */
+	private ui: ExtensionUIContext | undefined;
 	private readonly rows = new Map<string, { item: WidgetItem; spinner: Spinner }>();
 	private animation: TickerHandle | undefined;
 	private registered = false;
@@ -240,6 +241,25 @@ export class StatusWidget {
 		this.tui?.requestRender();
 	}
 
+	/**
+	 * Point this widget at another ui context — same rows, new host.
+	 *
+	 * `/reload` rebuilds the extension runtime in the same process: the old ui
+	 * handle is stale, but this object is still the only place the rows exist,
+	 * so the next instance rebinds instead of rebuilding — a rebuild would lose
+	 * titles, start times and the lifetime counters. `undefined` detaches: rows
+	 * are kept and nothing is drawn while no instance owns the widget.
+	 */
+	rebind(ui: ExtensionUIContext | undefined): void {
+		this.releaseWidget();
+		this.ui = ui;
+		if (!ui) {
+			this.stopAnimation();
+			return;
+		}
+		this.reconcile();
+	}
+
 	dispose(): void {
 		this.stopAnimation();
 		this.rows.clear();
@@ -250,11 +270,7 @@ export class StatusWidget {
 		this.done = 0;
 		this.failed = 0;
 		this.stopped = 0;
-		if (this.registered) {
-			this.ui.setWidget(WIDGET_KEY, undefined);
-			this.registered = false;
-		}
-		this.tui = undefined;
+		this.releaseWidget();
 	}
 
 	// ── Internal ───────────────────────────────────────────
@@ -356,7 +372,7 @@ export class StatusWidget {
 	}
 
 	private registerWidget(): void {
-		if (this.registered) return;
+		if (this.registered || !this.ui) return;
 		this.ui.setWidget(
 			WIDGET_KEY,
 			(tui, theme) => {
@@ -372,6 +388,21 @@ export class StatusWidget {
 			{ placement: "aboveEditor" },
 		);
 		this.registered = true;
+	}
+
+	/** Drop our claim on the host's widget registry. The host itself may be
+	 *  gone already (an invalidated runtime drops its widget map), which is
+	 *  why the release is best-effort — the flag matters more than the call. */
+	private releaseWidget(): void {
+		if (this.registered && this.ui) {
+			try {
+				this.ui.setWidget(WIDGET_KEY, undefined);
+			} catch {
+				// Stale runtime: its widgets went with it.
+			}
+		}
+		this.registered = false;
+		this.tui = undefined;
 	}
 
 	private render(theme: Theme, width?: number): string[] {
