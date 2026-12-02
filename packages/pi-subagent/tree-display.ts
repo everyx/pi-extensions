@@ -48,7 +48,12 @@ export function createSubtreeDisplay(opts: {
 	 *  display anchor. A sub-agent has no widget (rpc mode) but still must
 	 *  know its own subtree is alive to decide its own teardown. */
 	live: LiveTree;
-	/** Widget access — may lazily create it; undefined only in non-TUI. */
+	/** Widget access — the live one; undefined in non-TUI and before the first
+	 *  spawn has built it. Must NOT create it: this seam outlives the execute
+	 *  that wired it (a live child keeps reporting after spawn returned), so it
+	 *  cannot hold a tool ctx — after a reload that ctx throws, and the throw
+	 *  would surface inside an rpc stdout callback. Creation belongs to
+	 *  agent_spawn's execute, the one place with a fresh ctx in hand. */
 	getWidget(): AgentWidget | undefined;
 	/** Parent seam: report verbatim upward (non-root only). */
 	forward(event: AgentTreeEvent): void;

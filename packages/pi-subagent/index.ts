@@ -48,10 +48,10 @@ import { type AgentActivity, type AgentTreeEvent, MSG_STATUS_KEY, TREE_STATUS_KE
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
 import { resolveModel } from "./model.js";
-import { NOTIFICATION_CUSTOM_TYPE, notifyCompletion } from "./notification.js";
-import { PendingReports } from "./pending.js";
+import { NOTIFICATION_CUSTOM_TYPE, type NotificationAgent, notifyCompletion } from "./notification.js";
+import { type PendingReport, PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom } from "./protocol.js";
-import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
+import { AgentRegistry, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
 import { readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
@@ -124,6 +124,9 @@ function ensurePending(ctx: { mode: string; ui: unknown }): void {
 }
 
 function ensureWidget(ctx: { mode: string; ui: unknown }): AgentWidget | null {
+	// Only call this where the ctx is fresh (a tool execute). Reading `ctx.ui`
+	// after a reload throws "extension ctx is stale", so callers that may run
+	// outside an execute — the tree seam — read `shared().widget` instead.
 	captureUi(ctx);
 	const s = shared();
 	if (s.widget) return s.widget;
@@ -171,6 +174,19 @@ function widgetSurface(): WidgetSurface {
 		setStatus: (agentId, status) => w?.setStatus(agentId, status),
 		dispose: () => w?.dispose(),
 	};
+}
+
+/**
+ * The tree seam's widget source: the live widget, or nothing.
+ *
+ * Deliberately ctx-free. A child's telemetry arrives on an rpc stdout
+ * callback that outlives the execute that wired it, and after a reload any
+ * captured tool ctx throws "extension ctx is stale" — an uncaught throw there
+ * ends the host process. `shared().widget` is already the whole answer;
+ * creating it is agent_spawn's job, where a fresh ctx exists.
+ */
+export function treeWidget(): AgentWidget | undefined {
+	return shared().widget ?? undefined;
 }
 
 // ─── Tool parameter schemas ──────────────────────────────
@@ -378,11 +394,16 @@ async function handleMessage(
  * lands. The two are one delivery: pending.ts owns why the gap exists, pi
  * owns when it closes (message_end).
  *
- * Module-independent on purpose: the registry holds this callback across a
- * reload, so it reads the live handle from the shared state instead of
- * capturing one (a captured handle throws "extension ctx is stale").
+ * Module-independent on purpose: this outlives the extension instance that
+ * created it (an agent's completion, a settled run's retry), so it reads the
+ * live handle from the shared state instead of capturing one — a captured
+ * handle throws "extension ctx is stale" after a reload, and an uncaught
+ * throw out of a timer takes the host process with it.
+ *
+ * Takes the narrow `NotificationAgent` rather than the live process: a
+ * retried report may be handed to pi long after the agent is gone.
  */
-function deliverNotification(agent: RegisteredAgent, completion: AgentCompletion): void {
+function deliverNotification(agent: NotificationAgent, completion: AgentCompletion): void {
 	const s = shared();
 	if (!s.pi) {
 		// Between a reload's shutdown and its successor: the child finished, no
@@ -392,6 +413,22 @@ function deliverNotification(agent: RegisteredAgent, completion: AgentCompletion
 	}
 	s.pending?.add(agent, completion);
 	notifyCompletion(s.pi, agent, completion);
+}
+
+/**
+ * Re-hand a report that never landed. Same stale-handle rule as
+ * deliverNotification — read the live handle, defer while nobody owns the
+ * state — but only the delivery half: this report's queued line is already on
+ * screen (that is why it is being retried), and queueing it again would leave
+ * a second line that no card can ever settle.
+ */
+function redeliverReport(report: PendingReport): void {
+	const s = shared();
+	if (!s.pi) {
+		s.deferred.push(() => redeliverReport(report));
+		return;
+	}
+	notifyCompletion(s.pi, report.agent, report.completion);
 }
 
 /** Inbound messages (a child addresses @parent, forwards a sibling's message,
@@ -409,13 +446,19 @@ function onChildMessage(msg: AgentMessage): void {
 /**
  * Stop what nobody adopted. Scheduled by the departing instance, cancelled
  * implicitly by an adopting one (which flips `adopted`).
+ *
+ * The generation is what makes it safe to schedule one per reload: reloading
+ * again within the grace period would otherwise let the FIRST timer fire
+ * during the SECOND swap's window — `adopted` is false there too, and it
+ * would stop agents a successor is about to adopt. `graceMs` is a parameter so
+ * that window can be exercised without waiting two minutes.
  */
-function scheduleOrphanFallback(s: SubagentState): void {
+export function scheduleOrphanFallback(s: SubagentState, generation: number, graceMs = ORPHAN_GRACE_MS): void {
 	setTimeout(() => {
-		if (s.adopted) return;
+		if (s.adopted || s.detachGen !== generation) return;
 		void s.registry.shutdown();
 		s.pending?.dispose();
-	}, ORPHAN_GRACE_MS).unref();
+	}, graceMs).unref();
 }
 
 /**
@@ -445,6 +488,7 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 		ui: undefined,
 		deferred: [],
 		adopted: true,
+		detachGen: 0,
 	};
 	writeState(s);
 	return s;
@@ -470,7 +514,8 @@ export default function (pi: ExtensionAPI) {
 
 	// One registry per *process*, not per session: `/reload` re-imports this
 	// module but the agents it tracks keep running, so the successor adopts the
-	// same registry and re-points its seams at itself (registry.rebind).
+	// same registry. Its seams (notify / getWidget) are module closures that
+	// read the shared state at call time, so they need no re-pointing.
 	const s = adoptOrCreate(pi);
 	const registry = s.registry;
 
@@ -549,10 +594,7 @@ export default function (pi: ExtensionAPI) {
 				const subtree = createSubtreeDisplay({
 					hasParent: HAS_PARENT,
 					live: s.liveTree,
-					getWidget: () => {
-						ensureWidget(ctx);
-						return shared().widget ?? undefined;
-					},
+					getWidget: treeWidget,
 					forward: (event) => tree.report(event),
 				});
 				// Short human-name id (max, zoe…) — the LLM-facing reference. No tree
@@ -869,8 +911,12 @@ export default function (pi: ExtensionAPI) {
 		// Deferred: pi hands settle-time messages to the model immediately after
 		// this event, and re-sending ahead of that would report the same result
 		// twice. One turn of the event loop is too early; this is not.
+		// The timer outlives this instance (a reload can land inside the delay),
+		// so it goes through the same live-handle rule as every other delivery
+		// rather than capturing `pi` — a stale handle throws, and the throw would
+		// be uncaught.
 		setTimeout(() => {
-			shared().pending?.undelivered(settledAt, (report) => notifyCompletion(pi, report.agent, report.completion));
+			shared().pending?.undelivered(settledAt, redeliverReport);
 		}, REDELIVERY_DELAY_MS);
 	});
 
@@ -890,18 +936,22 @@ export default function (pi: ExtensionAPI) {
 		s.adopted = true;
 		s.pi = pi;
 		s.ui = ctx.ui as StatusSink;
-		// The registry kept its agents; only its outward seams pointed at the
-		// instance that is now invalid.
-		s.registry.rebind({
-			notify: (agent, completion) => deliverNotification(agent, completion),
-			getWidget: () => widgetSurface(),
-		});
 		// The surfaces kept their rows; they only need a host that is not stale.
 		const ui = ctx.mode === "tui" ? (ctx.ui as ExtensionUIContext) : undefined;
 		s.widget?.rebind(ui);
 		s.pending?.rebind(ui);
-		// Anything that finished while nobody owned the state goes out now.
-		for (const job of s.deferred.splice(0)) await job();
+		// Anything that finished while nobody owned the state goes out now. One
+		// failing job must not swallow the rest: these reports have no other way
+		// to reach the model, and a stuck queue would hold them all forever.
+		while (s.deferred.length > 0) {
+			const job = s.deferred.shift();
+			if (!job) break;
+			try {
+				await job();
+			} catch {
+				// Dropped on purpose: retrying in place would spin.
+			}
+		}
 	});
 
 	// ── Cleanup on exit ─────────────────────────────────
@@ -917,7 +967,8 @@ export default function (pi: ExtensionAPI) {
 			s.ui = undefined;
 			s.widget?.rebind(undefined);
 			s.pending?.rebind(undefined);
-			scheduleOrphanFallback(s);
+			s.detachGen++;
+			scheduleOrphanFallback(s, s.detachGen);
 			return;
 		}
 
