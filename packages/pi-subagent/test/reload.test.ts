@@ -13,13 +13,18 @@
  * same way it fails in a real process.
  */
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { afterEach, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentCompletion } from "../agent-process.js";
-import extension, { scheduleOrphanFallback, treeWidget } from "../index.js";
+import { finishFailedWake, notifyWake, redeliverReport, type WakeAgent } from "../completion.js";
+import type { AgentTreeEvent } from "../event-interpret.js";
+import extension, { onChildMessage, scheduleOrphanFallback, treeWidget } from "../index.js";
+import { NOTIFICATION_CUSTOM_TYPE } from "../notification.js";
 import { PendingReports } from "../pending.js";
 import type { RegisteredAgent } from "../registry.js";
-import { clearState, readState, shared } from "../state.js";
+import { clearState, ownedByConversation, readState, shared } from "../state.js";
+import { createSubtreeDisplay } from "../tree-display.js";
 import { AgentWidget } from "../widget.js";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
@@ -141,6 +146,10 @@ describe("reload — the agents outlive the extension instance", () => {
 		assert.equal(stopped, 0, "a reload must not stop the agents");
 		assert.equal(readState()?.pi, null, "no owner between the two instances");
 		assert.ok(readState()?.registry.lookup("abe"), "the registry kept the agent");
+		// The tree is shared state too, but a reload is the one shutdown that must
+		// leave it alone: those agents are still running and the successor keeps
+		// draining this very tree.
+		assert.deepEqual(readState()?.liveTree.liveIds(), ["abe"], "a reload keeps the tree");
 	});
 
 	it("carries a report that lands in the gap to the next instance", async () => {
@@ -339,6 +348,331 @@ describe("reload — the agents outlive the extension instance", () => {
 		assert.equal(b.sent.length, 1, "the successor's handle delivers the report");
 		assert.equal(a.sent.length, 0, "the departed instance never speaks again");
 		assert.equal(stopped, 0, "and the agents were never stopped");
+	});
+
+	// The tree is parked on the shared state (state.ts), so unlike before the
+	// reload work it survives the module — and a session switch keeps the same
+	// process running. Nothing will ever report the removals for the agents that
+	// died with the conversation, so the tree has to be wound down by hand.
+	it("ends the live tree with the conversation that owned it", async () => {
+		const a = host();
+		extension(a.pi);
+		shared().registry.register(
+			trackedAgent(() => {}),
+			"running",
+		);
+		// abe spawned a grandchild: only telemetry knows it exists, and its process
+		// dies with abe's, so no `remove` for it will ever arrive here.
+		shared().liveTree.add("abe", "");
+		shared().liveTree.add("kid", "abe");
+		const drained = shared().liveTree.whenDrained("abe");
+
+		await a.fire("session_shutdown", { reason: "new" });
+
+		// Raced, not awaited: an unfixed tree would hang the case rather than fail it.
+		assert.equal(
+			await Promise.race([drained, sleep(50).then(() => "pending")]),
+			undefined,
+			"the waiter is released when the conversation ends",
+		);
+		assert.deepEqual(shared().liveTree.liveIds(), [], "no id outlives the conversation");
+	});
+
+	// A held agent's finish chain runs after the session is already gone: clear()
+	// releases its waiter on a microtask, and that chain notifies. The runner pi
+	// has invalidated by then throws, so the report has to be dropped here — and
+	// dropped, not parked: `deferred` replays into a successor of the SAME
+	// conversation, and this one is over.
+	it("drops a completion that arrives after the conversation ended", async () => {
+		const a = host();
+		extension(a.pi);
+		const agent = trackedAgent(() => {});
+		shared().registry.register(agent, "running");
+		const pending = new PendingReports(tuiHost().ui as never);
+		shared().pending = pending;
+		// abe's grandchild exists only as telemetry and dies with abe's process,
+		// so a held abe waits on a removal that can never arrive.
+		shared().liveTree.add("abe", "");
+		shared().liveTree.add("kid", "abe");
+		const held = shared().liveTree.whenDrained("abe");
+
+		await a.fire("session_shutdown", { reason: "new" });
+		a.stale(); // what pi does to the runner the moment this handler returns
+		await held; // clear() released the waiter — its finish chain runs now
+		shared().registry.complete(agent, done);
+		await Promise.resolve();
+
+		assert.equal(
+			(a.sent as { customType?: string }[]).filter((m) => m.customType === NOTIFICATION_CUSTOM_TYPE).length,
+			0,
+			"the ended conversation's handle is not used for a report",
+		);
+		assert.equal(shared().deferred.length, 0, "nothing is parked for a future conversation");
+		assert.equal(
+			pending.undelivered(Date.now() + 1, () => {}),
+			0,
+			"and no queued line is left behind",
+		);
+		// Without this the state keeps a handle pi has already invalidated, which
+		// every future reader of `s.pi` would only survive by remembering `ended`.
+		assert.equal(readState()?.pi, null, "no owner survives the conversation");
+	});
+
+	it("lets the next conversation deliver again", async () => {
+		const a = host();
+		extension(a.pi);
+		await a.fire("session_shutdown", { reason: "new" });
+		assert.equal(readState()?.ended, true, "the ended conversation is closed");
+
+		// pi re-runs the factory for the new session (same module instance).
+		const b = host();
+		extension(b.pi);
+		assert.equal(readState()?.ended, false, "a new conversation has an owner again");
+
+		// The flag alone proves nothing: a report has to go out. Silent for good is
+		// the failure mode here — every delivery path returns on its first line.
+		const agent = trackedAgent(() => {});
+		shared().registry.register(agent, "running");
+		await shared().registry.complete(agent, done);
+		assert.equal(
+			(b.sent as { customType?: string }[]).filter((m) => m.customType === NOTIFICATION_CUSTOM_TYPE).length,
+			1,
+			"the new conversation receives its reports",
+		);
+	});
+
+	// Both of these would otherwise park the report in `deferred`, which the next
+	// /reload replays into a conversation that never heard of this agent.
+	it("a retry after the conversation ended parks nothing", async () => {
+		const a = host();
+		extension(a.pi);
+		await a.fire("session_shutdown", { reason: "new" });
+
+		redeliverReport({ agent: { agentId: "abe", label: "counter" }, completion: done });
+
+		assert.equal(shared().deferred.length, 0, "an unreadable report is dropped, not queued");
+	});
+
+	it("an inbound message after the conversation ended parks nothing", async () => {
+		const a = host();
+		extension(a.pi);
+		await a.fire("session_shutdown", { reason: "new" });
+
+		onChildMessage({ to: "@parent", from: "abe", message: "need a decision" });
+
+		assert.equal(shared().deferred.length, 0, "an unroutable message is dropped, not queued");
+	});
+
+	// A spawned agent's callbacks outlive the spawn: the child's last stdout bytes
+	// are still in the pipe when the conversation ends, and shutdown only asks it
+	// to stop. Those bytes can be dispatched after the next session's instance has
+	// adopted the state — which resets `ended` — so the only thing that can tell
+	// them apart is the generation they were born in.
+	it("every callback bound to a dead conversation drops itself", async () => {
+		const a = host();
+		extension(a.pi);
+		const calls: string[] = [];
+		const handlers = ownedByConversation(shared().convGen, {
+			onMessage: () => void calls.push("onMessage"),
+			onTreeEvent: () => void calls.push("onTreeEvent"),
+			onIdle: () => void calls.push("onIdle"),
+			onDelta: () => void calls.push("onDelta"),
+			onActivityChange: () => void calls.push("onActivityChange"),
+		});
+		// Walk the object instead of a list of names: a property the wrapper failed
+		// to cover would still be reachable here, and would show up as an extra call.
+		const callAll = (): void => {
+			for (const value of Object.values(handlers)) {
+				assert.equal(typeof value, "function");
+				(value as () => void)();
+			}
+		};
+
+		callAll();
+		assert.deepEqual(
+			calls,
+			["onMessage", "onTreeEvent", "onIdle", "onDelta", "onActivityChange"],
+			"all of them work while the conversation lives",
+		);
+
+		calls.length = 0;
+		await a.fire("session_shutdown", { reason: "new" });
+		const b = host();
+		extension(b.pi); // a new conversation — and `ended` is false again
+		assert.equal(readState()?.ended, false, "so `ended` alone would let them through");
+
+		callAll();
+		assert.deepEqual(calls, [], "and none of them after it ended");
+	});
+
+	it("a late tree event cannot resurrect a dead conversation's rows", async () => {
+		const a = host();
+		extension(a.pi);
+		const uiA = tuiHost();
+		const widget = new AgentWidget(uiA.ui as never);
+		shared().widget = widget;
+		shared().liveTree.add("abe", "");
+		widget.add(agentRow as never, "running");
+		assert.deepEqual(uiA.live(), ["pi-ui-status"], "the agent has a row");
+
+		// The wiring agent_spawn hands to AgentProcess: tree events land on the live
+		// tree and, at the root, on the widget.
+		const subtree = createSubtreeDisplay({
+			hasParent: false,
+			live: shared().liveTree,
+			getWidget: treeWidget,
+			forward: () => {},
+		});
+		const late = ownedByConversation(shared().convGen, {
+			onTreeEvent: (event: AgentTreeEvent) => subtree.onTreeEvent(event),
+		});
+
+		await a.fire("session_shutdown", { reason: "new" });
+		const b = host();
+		extension(b.pi);
+		assert.deepEqual(uiA.live(), [], "the dead session took its row with it");
+
+		late.onTreeEvent({
+			op: "add",
+			id: "late-kid",
+			label: "late",
+			startedAt: Date.now(),
+			depth: 1,
+			status: "running",
+			parent: "abe",
+		});
+
+		assert.deepEqual(shared().liveTree.liveIds(), [], "no id comes back into the new conversation");
+		assert.deepEqual(uiA.live(), [], "and the disposed widget is not re-registered (the ghost row)");
+	});
+
+	// The entrance guard is not enough for these: the work they do is behind an
+	// RPC round-trip to the child (`last_output`, `get_session_stats`), and a
+	// switch does not wait for it to come back. So the callback is outlived by its
+	// own await, and only the generation can tell it that the ship has sailed.
+	const wakeAgent = (lastOutput: () => Promise<string>): WakeAgent => ({
+		agentId: "abe",
+		label: "counter",
+		startedAt: Date.now(),
+		lastOutput,
+		getStats: async () => ({ tokens: 7, toolUses: 2 }),
+	});
+
+	const notifications = (sent: unknown[]): number =>
+		(sent as { customType?: string }[]).filter((m) => m.customType === NOTIFICATION_CUSTOM_TYPE).length;
+
+	it("a wake report whose round-trip outlives the conversation is dropped", async () => {
+		const a = host();
+		extension(a.pi);
+		const gen = shared().convGen;
+		let release: (text: string) => void = () => {};
+		const slow = new Promise<string>((resolve) => {
+			release = resolve;
+		});
+		const pending = notifyWake(
+			wakeAgent(() => slow),
+			"completed",
+			gen,
+		);
+		await Promise.resolve(); // let it park on the round-trip
+
+		// The switch happens while the child is still answering.
+		await a.fire("session_shutdown", { reason: "new" });
+		const b = host();
+		extension(b.pi); // a new conversation, `ended` false again
+		assert.ok(readState()?.pi, "the successor owns the state");
+
+		release("the answer nobody is waiting for any more");
+		await pending;
+
+		assert.equal(notifications(b.sent), 0, "the new conversation does not receive it");
+		assert.equal(notifications(a.sent), 0, "and the dead one cannot either");
+		assert.equal(shared().deferred.length, 0, "nor is it parked for later");
+	});
+
+	it("a wake report that starts too late never reaches the child", async () => {
+		const a = host();
+		extension(a.pi);
+		const gen = shared().convGen;
+		await a.fire("session_shutdown", { reason: "new" });
+		const b = host();
+		extension(b.pi);
+
+		let asked = 0;
+		await notifyWake(
+			wakeAgent(async () => {
+				asked++;
+				return "late";
+			}),
+			"completed",
+			gen,
+		);
+
+		assert.equal(asked, 0, "the entrance check keeps it from even asking the child");
+		assert.equal(notifications(b.sent), 0);
+	});
+
+	it("still reports when the conversation survived the round-trip", async () => {
+		const a = host();
+		extension(a.pi);
+		const agent = wakeAgent(async () => "the answer");
+		shared().registry.register(
+			trackedAgent(() => {}),
+			"running",
+		);
+		await notifyWake(agent, "completed", shared().convGen);
+		assert.equal(notifications(a.sent), 1, "the guard must not cost a normal report");
+	});
+
+	it("a failed wake cleans up only inside its own conversation", async () => {
+		const a = host();
+		extension(a.pi);
+		const gen = shared().convGen;
+		const seen: string[] = [];
+		const seams = {
+			removeRow: (id: string) => void seen.push(`remove:${id}`),
+			stop: async (id: string) => void seen.push(`stop:${id}`),
+		};
+		// Park it on the round-trip, then end the conversation under it.
+		const pending = finishFailedWake(
+			wakeAgent(async () => "boom"),
+			gen,
+			seams,
+		);
+		await a.fire("session_shutdown", { reason: "new" });
+		const b = host();
+		extension(b.pi);
+		await pending;
+
+		assert.deepEqual(seen, [], "no row removed, no agent stopped in the new conversation");
+		assert.deepEqual(shared().liveTree.liveIds(), [], "the new tree stays empty");
+		assert.ok(!shared().registry.lookup("abe"), "and no agent is resurrected");
+		assert.equal(notifications(b.sent), 0);
+
+		// The same chain inside its own conversation does clean up — otherwise the
+		// assertion above would hold for the wrong reason.
+		const survivor: string[] = [];
+		await finishFailedWake(
+			wakeAgent(async () => "boom"),
+			shared().convGen,
+			{
+				removeRow: (id) => void survivor.push(`remove:${id}`),
+				stop: async (id) => void survivor.push(`stop:${id}`),
+			},
+		);
+		assert.deepEqual(survivor, ["remove:abe", "stop:abe"]);
+	});
+
+	// Nothing above guards the *wiring*: both cases build their own wrapped object,
+	// so dropping ownedByConversation() at the constructor would leave every one of
+	// them green while the rule stopped applying to real agents. A behavioural test
+	// cannot reach that seam without spawning a child, so this reads the source.
+	it("constructs the agent through the conversation guard, not around it", async () => {
+		const source = await readFile(new URL("../index.ts", import.meta.url), "utf8");
+		const constructions = source.match(/new AgentProcess\(/g) ?? [];
+		const guarded = source.match(/new AgentProcess\(\s*ownedByConversation\(/g) ?? [];
+		assert.equal(constructions.length, guarded.length, "every AgentProcess gets a guarded callback object");
+		assert.ok(guarded.length > 0, "no AgentProcess found at all — did the construction move?");
 	});
 
 	it("stops everything when the session itself ends", async () => {

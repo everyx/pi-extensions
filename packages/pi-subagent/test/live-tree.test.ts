@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createLiveTree } from "../live-tree.js";
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe("createLiveTree — lifecycle, independent of any UI", () => {
 	it("tracks who is alive under whom", () => {
 		const t = createLiveTree();
@@ -108,5 +110,38 @@ describe("createLiveTree — lifecycle, independent of any UI", () => {
 		const t = createLiveTree();
 		t.add("a", "");
 		assert.deepEqual(t.remove("ghost"), []);
+	});
+});
+
+describe("createLiveTree — clear() ends a conversation", () => {
+	it("resolves a waiter whose subtree can no longer report a removal", async () => {
+		const t = createLiveTree();
+		t.add("a", "");
+		t.add("b", "a");
+		const drained = t.whenDrained("a");
+		let settled = false;
+		void drained.then(() => {
+			settled = true;
+		});
+		await Promise.resolve();
+		assert.equal(settled, false, "b is still alive, so the wait is real");
+
+		t.clear();
+
+		// Raced, not awaited: without the fix the promise never settles and the
+		// test would hang instead of failing.
+		assert.equal(await Promise.race([drained, sleep(50).then(() => "pending")]), undefined);
+		assert.equal(settled, true);
+		assert.deepEqual(t.liveIds(), [], "and no stale id survives");
+	});
+
+	it("a cleared tree is empty, so nothing is left to drain", async () => {
+		const t = createLiveTree();
+		t.add("a", "");
+		t.add("b", "a");
+		t.clear();
+		assert.deepEqual(t.liveIds(), []);
+		assert.equal(t.hasLiveDescendants("a"), false);
+		await t.whenDrained("a");
 	});
 });

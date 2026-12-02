@@ -53,6 +53,17 @@ export interface SubagentState {
 	 *  fallback captures it so a timer from an earlier reload cannot act on a
 	 *  later one's detached window. */
 	detachGen: number;
+	/** This conversation is over (a session switch, or quit). Reports that
+	 *  arrive from here on have no reader — they must be dropped, not queued:
+	 *  `deferred` belongs to a reload, whose successor speaks for the SAME
+	 *  conversation. Reset when an instance adopts the state. */
+	ended: boolean;
+	/** How many conversations this process has been through. Monotonic, never
+	 *  reset: a callback that captured the value it was born with can tell that
+	 *  it now speaks for a conversation that is gone. `ended` cannot do that
+	 *  job — a successor resets it, and the old conversation's last bytes can be
+	 *  dispatched after the successor has taken over. */
+	convGen: number;
 }
 
 /** One process, one key: module identity changes across reloads, this does not. */
@@ -84,4 +95,33 @@ export function shared(): SubagentState {
 	const current = readState();
 	if (!current) throw new Error("pi-subagent: state read before the extension entry created it");
 	return current;
+}
+
+/**
+ * Bind every callback of `handlers` to the conversation it was born in.
+ *
+ * A spawned agent holds callbacks that run long after spawn returned: a tree
+ * event arrives on the child's stdout, a finish chain runs when a held waiter
+ * releases. A conversation switch does not wait for the old child's last bytes
+ * (shutdown only asks the child to stop; the pipe may still deliver), so those
+ * can be dispatched after the next session's instance has adopted the state
+ * and reset `ended`. Carrying a generation is what settles it: `convGen` never
+ * goes back, so a callback from a dead conversation drops itself.
+ *
+ * Every function-valued property is wrapped, not a named list — a sixth
+ * callback must not be able to forget the rule.
+ */
+export function ownedByConversation<T extends object>(gen: number, handlers: T): T {
+	const guarded: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(handlers)) {
+		if (typeof value !== "function") {
+			guarded[key] = value;
+			continue;
+		}
+		guarded[key] = function (this: unknown, ...args: unknown[]): unknown {
+			if (shared().convGen !== gen) return undefined;
+			return (value as (...rest: unknown[]) => unknown).apply(this, args);
+		};
+	}
+	return guarded as T;
 }
