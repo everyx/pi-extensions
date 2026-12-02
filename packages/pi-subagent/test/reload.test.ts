@@ -289,6 +289,53 @@ describe("reload — the agents outlive the extension instance", () => {
 		assert.equal(treeWidget(), widget, "the live widget is the answer");
 	});
 
+	// The reload is a *fresh module instance* in the same process, not a second
+	// call into the one that is already loaded: the successor finds the parked
+	// state through `Symbol.for` (state.ts), never through a shared binding.
+	// Calling `extension()` twice from the static import cannot tell those two
+	// worlds apart — a query suffix gives a real second instance to check.
+	it("a second module instance adopts the state the first one parked", async () => {
+		const stateUrl = new URL("../state.ts", import.meta.url).href;
+		const indexUrl = new URL("../index.ts", import.meta.url).href;
+
+		const a = host();
+		extension(a.pi); // instance #1 — the static import
+		let stopped = 0;
+		shared().registry.register(
+			trackedAgent(() => stopped++),
+			"running",
+		);
+
+		// (1) Both module instances resolve to one parked object. The state module
+		// is imported fresh too: comparing two functions of ONE instance would be
+		// a tautology (and would still pass if the state lived in a module-level
+		// `let`), so the identity check below is what makes this test worth having.
+		const freshState = (await import(`${stateUrl}?fresh=1`)) as typeof import("../state.js");
+		assert.notEqual(freshState.shared, shared, "the query-suffixed import is a second module instance");
+		assert.equal(freshState.shared(), shared(), "one parked state, two module instances");
+
+		// The swap: the old instance detaches, then a child finishes in the gap.
+		await a.fire("session_shutdown", { reason: "reload" });
+		const agent = shared().registry.lookup("abe");
+		assert.ok(agent);
+		await shared().registry.complete(agent, done);
+		assert.equal(a.sent.length, 0, "nothing can be delivered while no instance owns the state");
+
+		// (2) A's agent is still addressable from the other module instance.
+		const fresh = (await import(`${indexUrl}?fresh=1`)) as typeof import("../index.js");
+		assert.ok(freshState.readState()?.registry.lookup("abe"), "same registry, seen from the new instance");
+
+		// (3) The successor adopts and speaks through ITS handle only.
+		const b = host();
+		fresh.default(b.pi);
+		await b.fire("session_start", { reason: "reload" }, ctx(tuiHost().ui));
+
+		assert.equal(b.sent.length, 1, "the successor's handle delivers the report");
+		assert.equal(a.sent.length, 0, "the departed instance never speaks again");
+		assert.equal(freshState.readState(), shared(), "still one state after the swap");
+		assert.equal(stopped, 0, "and the agents were never stopped");
+	});
+
 	it("stops everything when the session itself ends", async () => {
 		for (const reason of ["quit", "new", "resume", "fork"]) {
 			clearState();
