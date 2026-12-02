@@ -232,7 +232,11 @@ describe("PendingReports — undelivered reports get a second chance", () => {
 		pending.add(abe, rep("completed", "bg done"));
 
 		let calls = 0;
-		const settledAt = Date.now() - 1;
+		// A whole second before the queueing, so "this report was queued after the
+		// settle" is a fact rather than a race against the millisecond the two
+		// Date.now() calls happen to fall in — the same-millisecond case made this
+		// case fail about one run in ten.
+		const settledAt = Date.now() - 1_000;
 		assert.equal(
 			pending.undelivered(settledAt, () => calls++),
 			0,
