@@ -49,6 +49,10 @@ export interface SubagentState {
 	deferred: Array<() => Promise<void> | void>;
 	/** True once a successor has taken over this state. */
 	adopted: boolean;
+	/** Monotonic count of detaches (one per reload shutdown). The orphan
+	 *  fallback captures it so a timer from an earlier reload cannot act on a
+	 *  later one's detached window. */
+	detachGen: number;
 }
 
 /** One process, one key: module identity changes across reloads, this does not. */
