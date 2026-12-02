@@ -130,7 +130,7 @@ session: /path/...jsonl
 
 - 跟踪所有 spawn 的 agent；完成后非 persistent 移除、persistent 转 idle 驻留保持可寻址
 - 非 persistent 完成/停止立即移除——完成结果由通知卡承担；**persistent 完成后保留 idle 行**（可寻址性可见，‖ 标记，不参与进度计数，可被 agent_stop 移除）
-- 嵌套行（tree telemetry）用 **upsert** 而非 add：同一个 persistent 后代会上报两次（spawn 落定 = running，驻留 = idle），第二次是状态变更不是重复——`add` 对已知 id 是 no-op，用它会让该行永远转圈
+- 嵌套行（tree telemetry）用 **upsert** 而非 add：同一个 persistent 后代会上报多次（spawn 落定 = running，驻留 = idle，**每次被唤醒 = running**，醒来一轮跑完 = idle），后续几次都是状态变更不是重复——`add` 对已知 id 是 no-op，用它会让该行永远转圈；而**上报过 idle 之后仍要保留 `tracked`**，否则它的 activity 事件会被整批丢掉，行就空在那里
 - 标题行 meta（外层括号 + `·` 分隔，对齐 card header）：`done n/total` 进度 + 实时分段（`n running` / `n idle`）+ 异常计数（`n failed` error 色 / `n stopped`）——行空 widget 消失，计数随下次任务批重置
 - **蜂群降级**：行数超出预算时自动切换——running（活跃）与 failed（异常）行优先，其余折叠为计数行（对齐 Kimi swarm 两档思路）
 - 每行下方追加最新活动摘录（与标题文本起点对齐，实时更新）：工具调用、Thinking...、或最新正文尾部；截断宽度感知终端宽（render 传入），尾部截断
@@ -280,6 +280,15 @@ queued → running ──→ completed（通知）
 - **非 root**：逐跳 verbatim 转发（depth + 1），最终由 root 落到 widget
 
 机制：所有节点对**所有** spawn 上报树事件，`parent`（直系父 id）逐跳原样保留、只有 depth 增长。`resolveTreeAnchor` 因此只剩两个分支（forward / widget）——fold 分支随前台 spawn 一起删除。
+
+**一轮结束时报什么，是一个纯函数**（`tree-display.ts` 的 `completionReport`，表驱动测试覆盖五个分支），接线只有一行 apply：
+
+| agent 结局 | 上报 |
+|---|---|
+| persistent + completed | `add(..., "idle")` —— 进程还驻留着，摘掉行等于说它没了 |
+| 其余（失败 / 停止 / 非 persistent 完成） | `remove(..., done/failed/stopped)` |
+
+状态变更（idle ⇄ running）由 `widgetSurface().setStatus` 上报 `add`：唤醒那一跳没有 spawn 闭包可用，而 `registry.deliver`/`markIdle` 都经由这个缝。同一个 id 的同一种状态只报一次（`tracked` 里存着上次报的状态），所以"完成时已报 idle、紧接着 `registry.complete` 又置 idle"是**一个事实**而不是两次上报。
 
 **父行消失即子树消失**：节点被停/完成时，它自己就是「报告子孙行 remove」的那个进程——进程一死，遥测随之中断（stdin EOF 会级联杀死后代进程，但不产生任何事件）。所以 `AgentWidget.remove` 递归摘掉该行整棵子树，结果一律记 `stopped`——按构造，此时仍在世的后代都是被祖先的退出带走的。
 
