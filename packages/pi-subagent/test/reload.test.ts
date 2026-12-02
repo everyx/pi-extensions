@@ -315,6 +315,10 @@ describe("reload — the agents outlive the extension instance", () => {
 		assert.equal(freshState.shared(), shared(), "one parked state, two module instances");
 
 		// The swap: the old instance detaches, then a child finishes in the gap.
+		// The object that exists now is what a successor must adopt — captured
+		// before the swap so "it adopted" can be told from "it built a new one":
+		// two reads of one globalThis slot would agree no matter what happened.
+		const parkedBefore = shared();
 		await a.fire("session_shutdown", { reason: "reload" });
 		const agent = shared().registry.lookup("abe");
 		assert.ok(agent);
@@ -325,14 +329,15 @@ describe("reload — the agents outlive the extension instance", () => {
 		const fresh = (await import(`${indexUrl}?fresh=1`)) as typeof import("../index.js");
 		assert.ok(freshState.readState()?.registry.lookup("abe"), "same registry, seen from the new instance");
 
-		// (3) The successor adopts and speaks through ITS handle only.
+		// (3) The successor adopts (that object, not a new one) and speaks through
+		// ITS handle only.
 		const b = host();
 		fresh.default(b.pi);
+		assert.equal(freshState.readState(), parkedBefore, "the successor adopted the parked state");
 		await b.fire("session_start", { reason: "reload" }, ctx(tuiHost().ui));
 
 		assert.equal(b.sent.length, 1, "the successor's handle delivers the report");
 		assert.equal(a.sent.length, 0, "the departed instance never speaks again");
-		assert.equal(freshState.readState(), shared(), "still one state after the swap");
 		assert.equal(stopped, 0, "and the agents were never stopped");
 	});
 
