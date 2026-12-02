@@ -364,3 +364,44 @@ describe("AgentRegistry — stop / shutdown", () => {
 		assert.equal(widget?.disposed, true);
 	});
 });
+
+describe("AgentRegistry — claiming an id before the agent exists", () => {
+	it("the second claim of one id loses: that window is the whole point", async () => {
+		const registry = new AgentRegistry({ notify: () => {}, getWidget: () => null });
+		assert.equal(registry.claimAgentId("kane"), true);
+		assert.equal(registry.claimAgentId("kane"), false, "still in flight, not in the map yet");
+	});
+
+	it("registering ends the claim — the map is the authority afterwards", () => {
+		const registry = new AgentRegistry({ notify: () => {}, getWidget: () => null });
+		assert.equal(registry.claimAgentId("kane"), true);
+		registry.register({ agentId: "kane", label: "l", stoppedByControl: false, stop: async () => {} });
+		assert.equal(registry.lookup("kane")?.agentId, "kane");
+		assert.equal(registry.claimAgentId("kane"), false, "a live agent still holds it");
+	});
+
+	it("claim → register → finish frees the name again", async () => {
+		// The full round trip a resume takes: the claim survives registration (it
+		// becomes the map entry) and must really end there, or the id would stay
+		// unusable for the life of the process and every later resume of that
+		// session would silently fall back to a generated name.
+		const registry = new AgentRegistry({ notify: () => {}, getWidget: () => null });
+		assert.equal(registry.claimAgentId("kane"), true);
+		registry.register({ agentId: "kane", label: "l", stoppedByControl: false, stop: async () => {} });
+		await registry.stopAndRemove("kane");
+		assert.equal(registry.claimAgentId("kane"), true);
+	});
+
+	it("a released claim frees the name again (a spawn that never happened)", () => {
+		const registry = new AgentRegistry({ notify: () => {}, getWidget: () => null });
+		registry.claimAgentId("kane");
+		registry.releaseAgentId("kane");
+		assert.equal(registry.claimAgentId("kane"), true);
+	});
+
+	it("a generated id comes out already claimed", () => {
+		const registry = new AgentRegistry({ notify: () => {}, getWidget: () => null });
+		const id = registry.nextAgentId();
+		assert.equal(registry.claimAgentId(id), false, "nobody else can take what was just handed out");
+	});
+});

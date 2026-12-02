@@ -32,6 +32,9 @@ export interface SpawnSessionAgent {
 	model?: string;
 	thinking?: string;
 	startedAt: number;
+	/** Set by the child once it reports `get_state`; the identity sidecar is
+	 *  keyed by it, so the caller can record who owns the session. */
+	sessionPath?: string;
 	persistent?: boolean;
 	status: "queued" | "running" | "completed" | "failed" | "stopped";
 	stoppedByControl: boolean;

@@ -63,7 +63,11 @@ session: /path/...jsonl
 ✓ agent_spawn "检查 CI 配置" started
 ✗ agent_spawn "检查 CI 配置" start failed
   Model not found
+⠋ agent_spawn "检查 CI 配置" resuming…
+✓ agent_spawn "检查 CI 配置" resumed
 ```
+
+- 状态词由 `views.ts` 的 `spawnVerb` 单点产出，`resume` 参数在场即用 `resuming…`/`resumed`——续接的是已有会话，不是新开一个。词来源是**入参**（`ctx.args.resume`），不从 details 里透传，少一处会被人忘掉的接线
 
 - 状态一眼可辨（icon 前置）；失败原因按统一折叠规则处理（默认尾部预览 + 展开全显，对齐 bash 工具卡）
 - agent id 只进 LLM 的 tool content，卡片上不出现
@@ -151,6 +155,7 @@ types.ts           — 共享协议类型（RenderEvent / SubagentDetails / Noti
 render.ts          — 通知卡渲染器（消息面）；格式化直接取自 pi-ui（spinner.js/width.js 正典出口）
 widget.ts          — Agents 状态 widget
 name-gen.ts        — 短人名代理 id（测试）
+session-identity.ts— 身份跟着会话文件（`<sessionPath>.agent.json` sidecar + 原子占位）
 spawn-session.ts   — spawn 生命周期（单一非阻塞路径）+ 子树 drain 规则（表测试）
 nested-fold.ts     — 前景卡子树 telemetry 计数
 views.ts           — 三张工具卡 view（单一来源）
@@ -193,7 +198,7 @@ queued → running ──→ completed（通知）
 
 ### 消息模型（点对点投递，路由归 LLM）
 
-- **id**：短人名（`max` / `zoe` / `kai`…，随机池 + 进程内查重）——**无树结构**——对 LLM 只是"系统给的引用"（信息披露是唯一限制：父持有 spawn 的子 id、子知道 `@parent`）
+- **id**：短人名（`max` / `zoe` / `kai`…，随机池 + 进程内查重）；`resume` 时沿用该会话记录的 id（见「身份跟着会话走」，调用方没有指定命名的参数）——**无树结构**——对 LLM 只是"系统给的引用"（信息披露是唯一限制：父持有 spawn 的子 id、子知道 `@parent`）
 - **@ 引用语法**：受控文本（卡 title、widget 行、LLM content、通知 JSON）统一 `@max`——用户匹配对话里的 `@max`；参数 `to` 接受前导 `@`（机制剥除，引导的配套承诺）；`[from max]` 结构化标注保持裸名
 - **机制 = 纯投递器**：`agent_send(to)` 只投"直接子精确 id"或 `@parent`——**不认识的目标显式报错**——无自动转发、无机制层寻路
 - **路由 = LLM**：跨层/兄弟协调由每层 LLM 逐跳发起（它只寻址自己知道的 id；孙→祖 = 每跳 `@parent` 转发）——机制不做任何中间决策
@@ -288,7 +293,9 @@ queued → running ──→ completed（通知）
 
 ### 恢复既有会话（2026-10-19）
 
-`agent_spawn(resume: "<session path>", prompt, label)`：子进程用 `--session <path>` 启动（不再是 `--session-dir`），pi 加载那段历史，本次 prompt 在其上继续。恢复后是**新 id**——旧 id 已随进程消失，复用会让「id ↔ 进程」的对应关系带条件。
+`agent_spawn(resume: "<session path>", prompt, label)`：子进程用 `--session <path>` 启动（不再是 `--session-dir`），pi 加载那段历史，本次 prompt 在其上继续。
+
+**沿用原 id**（见下一节「身份跟着会话走」）。早先的做法是"恢复后换新 id，因为旧 id 已随进程消失"——那是把 id 当成进程的名字，于是「id ↔ 进程」只能一一对应、永久唯一。实际需要的是反过来：id 是可复用的句柄，**当下谁在用由 registry 的活体表（`agents` + 在飞占位）说了算**，进程消失只是让这个名字重新可用。这样模型记得的 `@kane` 在恢复之后仍然有效。
 
 路径来源：完成通知的 LLM 可见 JSON 里有 `session_path`，卡片 footer 里也给人看。
 
@@ -301,6 +308,18 @@ queued → running ──→ completed（通知）
 会话格式本身交给 pi：损坏文件它会明确回 `Session file is not a valid pi session`，权限错误也只有拥有者进程能判断——在扩展里重写解析器只会多一份真相。
 
 `--session` 与 `--session-dir` 互斥地表达同一件事（会话落在哪里），所以恢复时不传后者。
+
+### 身份跟着会话走（2026-12）
+
+`resume` 延续的那段会话，恢复后**沿用同一个 id**：模型上一轮记着 `@kane`，这一轮 `agent_send @kane` 仍然有效。id 怎么传过去——我们把它记在会话**旁边**，不花调用方的注意力：
+
+- **写**：spawn 落定、`agent.sessionPath` 已知之后，写 `<sessionPath>.agent.json`（`{agentId, label, model, createdAt}`），就在我们自己的 `subagent-sessions/` 目录里，不碰 pi 的任何约定。
+- **读**：`resume` 时先读它。命中且该 id **可用**（没被活着的 agent 占着）→ 用它；文件不存在 / 损坏 / 缺字段 / id 正被占 → 退回 `nextAgentId()` 生成一个，并在工具结果里明说 `Resumed as @x`（模型据此更新认知，否则它会以为旧名还能用）。读失败**永不抛错**：最坏也就是回到"换了个新名字"的老行为。
+- **清理**：sidecar 与会话文件同生共死——会话文件本来永不删除，所以不额外做回收。
+
+**为什么不去解析会话文件名**：`pi --session-dir X --session-id "agent.kane.ab12"` 确实能让文件名带上 id，代价是每次 spawn 都往 stderr 打一行 `Warning: No project session found with id …`（pi 没有 `--quiet`），而我们的 rpc 子进程是**捕获 stderr 用来报错的**——这行噪音会被算到子进程头上。而且文件名格式 `<fileTimestamp>_<sessionId>.jsonl` 是 pi 的实现细节，解析它等于把它变成我们的契约。sidecar 只依赖我们要的那一件事：会话文件在哪。
+
+**原子占位照旧**：两个并发的 `resume` 指向同一个 session 会读到同一个 id，所以 id 的取用是 `AgentRegistry.claimAgentId`（看 `agents` + 一个 `pendingClaims` 集合，同步完成）。`register()` 从 claims 摘除，spawn 失败/中止路径释放占位。复用语义不变：已结束的 agent 不在 claims 里，名字照旧可复用——这正是 `resume` 要的。
 
 ### 会话结束时的事实（2026-10-19）
 

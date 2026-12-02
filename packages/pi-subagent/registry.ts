@@ -69,6 +69,8 @@ export class AgentRegistry {
 	private readonly hasParent: boolean;
 	/** Names handed out this session — re-roll on collision (pool ~200). */
 	private readonly usedNames = new Set<string>();
+	/** Ids taken by a spawn that has not registered yet (`claimAgentId`). */
+	private readonly pendingClaims = new Set<string>();
 
 	constructor(deps: AgentRegistryDeps) {
 		this.notify = deps.notify;
@@ -85,11 +87,48 @@ export class AgentRegistry {
 	nextAgentId(): string {
 		const name = randomAgentName(this.usedNames);
 		this.usedNames.add(name);
+		this.pendingClaims.add(name);
 		return name;
 	}
 
-	/** Track a background agent: registry entry + widget row. */
+	/**
+	 * Take `agentId` for a spawn that has not produced an agent yet.
+	 *
+	 * `lookup()` alone cannot answer this: pi runs the tool calls of one
+	 * assistant message concurrently, and two resumes of the same session read
+	 * the same sidecar id, so both would find it free (neither has registered
+	 * yet) and the second `register()` would silently overwrite the first — an
+	 * agent nobody can address or stop, whose completion removes the other one.
+	 * A synchronous claim closes that window: whoever takes it first wins, and
+	 * the loser falls back to a generated id.
+	 *
+	 * Availability stays "alive or in flight", never "ever used": a finished
+	 * agent's id stays reusable, which is the whole point here.
+	 */
+	claimAgentId(agentId: string): boolean {
+		if (this.agents.has(agentId) || this.pendingClaims.has(agentId)) return false;
+		this.pendingClaims.add(agentId);
+		// Keep it out of the random pool, so a later generated id cannot land on
+		// a name that is already spoken for.
+		this.usedNames.add(agentId);
+		return true;
+	}
+
+	/** Hand back a claim whose spawn never produced an agent (failed, aborted,
+	 *  threw) — otherwise a name stays reserved for the life of the process by a
+	 *  spawn that never happened.
+	 *
+	 *  The name is deliberately NOT returned to the random pool: a generated id
+	 *  that got mentioned in a failed call should not reappear later for something
+	 *  else. Availability is the claim set, and that is what gets cleared. */
+	releaseAgentId(agentId: string): void {
+		this.pendingClaims.delete(agentId);
+	}
+
+	/** Track a background agent: registry entry + widget row. The claim taken at
+	 *  spawn time ends here — the map is the authority from now on. */
 	register(agent: RegisteredAgent, status: "running" | "idle" = "running"): void {
+		this.pendingClaims.delete(agent.agentId);
 		this.agents.set(agent.agentId, agent);
 		this.getWidget()?.add(agent, status);
 	}

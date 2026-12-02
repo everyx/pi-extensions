@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatFrom, parseLine, routeMessage, serializeCommand } from "../protocol.js";
+import { formatFrom, parseLine, routeMessage, serializeCommand, stripIdRef } from "../protocol.js";
 
 describe("serializeCommand", () => {
 	it("serializes a prompt command as a single LF-terminated line", () => {
@@ -151,6 +151,21 @@ describe("routeMessage — in-tree routing (per-hop, O(1))", () => {
 		const d2 = routeMessage(msg("zzz", ""), ["a2"], false);
 		assert.equal(d2.kind, "error");
 		if (d2.kind === "error") assert.match(d2.reason, /zzz/);
+	});
+});
+
+describe("stripIdRef — the @-form we teach, read back", () => {
+	it("strips one leading @ and surrounding space", () => {
+		assert.equal(stripIdRef("kane"), "kane");
+		assert.equal(stripIdRef("@kane"), "kane");
+		// A caller quoting an id may pad it; an agent_stop that did not trim would
+		// report a live agent as "not running any more".
+		assert.equal(stripIdRef("  @kane  "), "kane");
+	});
+
+	it("leaves an unknown id unknown — no repairing", () => {
+		assert.equal(stripIdRef("Kane"), "Kane");
+		assert.equal(stripIdRef("@"), "");
 	});
 });
 

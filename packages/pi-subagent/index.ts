@@ -46,14 +46,15 @@ import { createLiveTree } from "./live-tree.js";
 import { resolveModel } from "./model.js";
 import { NOTIFICATION_CUSTOM_TYPE } from "./notification.js";
 import { PendingReports } from "./pending.js";
-import { type AgentMessage, formatFrom } from "./protocol.js";
+import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
 import { AgentRegistry, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
+import { resolveSpawnId, writeIdentity } from "./session-identity.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
 import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
 import { createSubtreeDisplay } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
-import { atId, sendView, spawnView, stopView } from "./views.js";
+import { atId, sendView, spawnVerb, spawnView, stopView } from "./views.js";
 import { AgentWidget } from "./widget.js";
 
 // ─── Running background agents registry ─────────────────────
@@ -557,9 +558,15 @@ export default function (pi: ExtensionAPI) {
 					getWidget: treeWidget,
 					forward: (event) => tree.report(event),
 				});
-				// Short human-name id (max, zoe…) — the LLM-facing reference. No tree
-				// structure: agents address only ids they were given, hop by hop.
-				const agentId = registry.nextAgentId();
+				// The handle everyone uses later (@id in cards, notifications, agent_send).
+				// A resume takes back the id recorded beside its session, so the model
+				// keeps addressing what it just continued; the claim is atomic, because
+				// two resumes of one session read the same recorded id
+				// (session-identity.ts owns both halves).
+				const agentId = resolveSpawnId(resume, registry);
+				// A resume continues an existing session, and the card says so in all
+				// three of its moments (views.ts spawnVerb owns the wording).
+				const resumed = Boolean(resume);
 				const live = createLiveChannels({
 					// getWidget, not widget: the widget is created on first use, so a
 					// captured reference would be null for every update before that.
@@ -571,65 +578,62 @@ export default function (pi: ExtensionAPI) {
 				// late event must find itself orphaned rather than write into the state
 				// a successor has already adopted.
 				const gen = shared().convGen;
-				const agent = new AgentProcess(
-					ownedByConversation(gen, {
-						agentId,
-						cwd: ctx.cwd,
-						model: resolved.model,
-						thinking: params.thinking ?? pi.getThinkingLevel(),
-						tools: params.tools,
-						label,
-						sessionDir: SUBAGENT_SESSION_DIR,
-						resumeSessionPath: resume,
-						timeoutMs: params.timeoutMs,
-						// Resident after completion (idle, zero token) — explicit opt-in.
-						persistent: params.persistent,
-						// Identity for in-tree messaging: PI_SUBAGENT_AGENT_ID marks this
-						// process as a child (agent_send is registered on every instance).
-						env: childEnv(agentId, MY_DEPTH),
-						// Child→parent messages re-enter the router on this hop. Tree telemetry
-						// from deeper spawns forwards up (depth + 1) or lands on the root widget.
-						onMessage: onChildMessage,
-						onTreeEvent: (event) => subtree.onTreeEvent(event),
-						// A wake finished. Completed: its output must reach this spawner's
-						// context — symmetric with the first-completion notification, an
-						// agent_send "delivered" alone would leave the answer unread.
-						// Deliberate stops stay silent (stoppedByControl). A failed
-						// follow-up is reported (abnormal end) then cleaned up.
-						onIdle: (outcome) => {
-							if (outcome === "completed") {
-								if (!agent.stoppedByControl) {
-									void notifyWake(agent, "completed", gen).catch(() => {}); // best-effort: must not crash the host
-								}
-								registry.markIdle(agentId);
-								return;
-							}
-							// The report and the cleanup both wait on a round-trip to the
-							// child, so both re-check the generation (completion.ts).
-							void finishFailedWake(agent, gen, {
-								removeRow: (id) => tree.remove(id, "failed"),
-								stop: (id) => registry.stopAndRemove(id),
-							}).catch(() => {}); // best-effort: a cleanup failure must not crash the host
-						},
-						// Where live output goes lives in live-output.ts: the widget row and
-						// the tree telemetry hear about every update.
-						onDelta: (delta) => live.onDelta(agent, delta),
-						onActivityChange: (activity) => live.onActivity(agent, activity),
-					}),
-				);
-
-				// Lifecycle lives in spawn-session.ts — this switch only formats
-				// outcomes into tool results; classification rules are table-tested
-				// in test/spawn-session.test.ts.
+				let agent: AgentProcess;
 				let outcome: SpawnOutcome;
 				try {
+					agent = new AgentProcess(
+						ownedByConversation(gen, {
+							agentId,
+							cwd: ctx.cwd,
+							model: resolved.model,
+							thinking: params.thinking ?? pi.getThinkingLevel(),
+							tools: params.tools,
+							label,
+							sessionDir: SUBAGENT_SESSION_DIR,
+							resumeSessionPath: resume,
+							timeoutMs: params.timeoutMs,
+							// Resident after completion (idle, zero token) — explicit opt-in.
+							persistent: params.persistent,
+							// Identity for in-tree messaging: PI_SUBAGENT_AGENT_ID marks this
+							// process as a child (agent_send is registered on every instance).
+							env: childEnv(agentId, MY_DEPTH),
+							// Child→parent messages re-enter the router on this hop. Tree telemetry
+							// from deeper spawns forwards up (depth + 1) or lands on the root widget.
+							onMessage: onChildMessage,
+							onTreeEvent: (event) => subtree.onTreeEvent(event),
+							// A wake finished. Completed: its output must reach this spawner's
+							// context — symmetric with the first-completion notification, an
+							// agent_send "delivered" alone would leave the answer unread.
+							// Deliberate stops stay silent (stoppedByControl). A failed
+							// follow-up is reported (abnormal end) then cleaned up.
+							onIdle: (outcome) => {
+								if (outcome === "completed") {
+									if (!agent.stoppedByControl) {
+										void notifyWake(agent, "completed", gen).catch(() => {}); // best-effort: must not crash the host
+									}
+									registry.markIdle(agentId);
+									return;
+								}
+								// The report and the cleanup both wait on a round-trip to the
+								// child, so both re-check the generation (completion.ts).
+								void finishFailedWake(agent, gen, {
+									removeRow: (id) => tree.remove(id, "failed"),
+									stop: (id) => registry.stopAndRemove(id),
+								}).catch(() => {}); // best-effort: a cleanup failure must not crash the host
+							},
+							// Where live output goes lives in live-output.ts: the widget row and
+							// the tree telemetry hear about every update.
+							onDelta: (delta) => live.onDelta(agent, delta),
+							onActivityChange: (activity) => live.onActivity(agent, activity),
+						}),
+					);
 					outcome = await runSpawnSession(agent, {
 						task,
 						signal,
 						hooks: {
 							onStarting: () =>
 								onUpdate?.({
-									content: [{ type: "text", text: `Starting ${agent.label}\u2026` }],
+									content: [{ type: "text", text: `${spawnVerb(resumed, "ing")} ${agent.label}\u2026` }],
 									details: {
 										label: agent.label,
 										model: agent.model,
@@ -642,6 +646,18 @@ export default function (pi: ExtensionAPI) {
 								ensureWidget(ctx); // widget row added via the registry (non-TUI: no-op)
 								ensurePending(ctx);
 								registry.register(a as AgentProcess);
+								// Record the id beside the session, so a later resume can
+								// take it back instead of inventing a new one. Written here
+								// because this is the first moment the child's session path
+								// exists; failure is not worth reporting (the spawn worked).
+								if (a.sessionPath) {
+									writeIdentity(a.sessionPath, {
+										agentId: a.agentId,
+										label: a.label,
+										model: a.model,
+										startedAt: a.startedAt,
+									});
+								}
 								tree.add(a, "running"); // up-report: my child exists
 								void a
 									.waitForCompletion()
@@ -682,6 +698,11 @@ export default function (pi: ExtensionAPI) {
 						},
 					});
 				} catch (err) {
+					// Neither the constructor nor the spawn produced an agent, so the
+					// claimed id is free again. The constructor is inside this try for
+					// the same reason: a throw before `register()` would otherwise keep
+					// the name unusable for the life of the process.
+					registry.releaseAgentId(agentId);
 					return toErrorResult(err);
 				}
 
@@ -689,31 +710,34 @@ export default function (pi: ExtensionAPI) {
 					case "spawn-failed":
 						// The isError return carries the failure to the LLM and the status
 						// line shows it to the user — no follow-up notification on top.
+						// Nothing registered, so the claimed id goes back.
+						registry.releaseAgentId(agentId);
 						return spawnErrorResult(outcome, { label: agent.label });
 
 					case "started": {
+						const settled: SubagentDetails = {
+							label: agent.label,
+							model: agent.model,
+							thinking: agent.thinking,
+							startedAt,
+						};
 						onUpdate?.({
-							content: [{ type: "text", text: `Started ${agent.label}` }],
-							details: {
-								label: agent.label,
-								model: agent.model,
-								thinking: agent.thinking,
-								startedAt,
-							} satisfies SubagentDetails,
+							content: [{ type: "text", text: `${spawnVerb(resumed, "ed")} ${agent.label}` }],
+							details: settled,
 						});
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Started agent @${agent.agentId}. Its result arrives as a notification.`,
+									// A resume always names the handle it got: either it is the old
+									// id (nothing to correct) or the session's identity was taken
+									// and the model must stop using the one it remembers.
+									text: resumed
+										? `Resumed as ${atId(agent.agentId)}. Its result arrives as a notification.`
+										: `Started agent ${atId(agent.agentId)}. Its result arrives as a notification.`,
 								},
 							],
-							details: {
-								label: agent.label,
-								model: agent.model,
-								thinking: agent.thinking,
-								startedAt,
-							} satisfies SubagentDetails,
+							details: settled,
 						};
 					}
 				}
@@ -736,7 +760,15 @@ export default function (pi: ExtensionAPI) {
 			const params = raw as StopParams;
 			// Honour the @ reference form we teach — strip once, use everywhere
 			// (lookup, stopAndRemove, details) so no @@ double prefix appears.
-			const agentId = params.agent_id.replace(/^@/, "");
+			// stripIdRef touches outer whitespace and one leading `@` only
+			// (`"  @kane  "` → `kane`), which is what a caller padding a quoted id
+			// looks like. An inner space (`"@ kane"`) is NOT repaired: an id we do
+			// not recognise stays unrecognised, rather than guessing who was meant.
+			//
+			// This is deliberately not `agent_send`'s normalisation: that one keeps
+			// `@parent`, because there the `@` marks the upward route rather than a
+			// name. Two shapes, two rules — see protocol.ts stripIdRef.
+			const agentId = stripIdRef(params.agent_id);
 			const agent = registry.lookup(agentId);
 
 			if (!agent) {

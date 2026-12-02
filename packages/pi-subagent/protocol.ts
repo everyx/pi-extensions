@@ -120,6 +120,19 @@ export function routeMessage(message: AgentMessage, childIds: readonly string[],
 	return { kind: "error", reason: `${message.to} is not running any more — spawn a new agent instead.` };
 }
 
+/**
+ * The `@id` form the UI teaches, normalised back into the id the registry keys
+ * on: surrounding space goes (a caller quoting an id may pad it) and one leading
+ * `@` is stripped. Nothing else — an id that comes back unknown stays unknown,
+ * because "repairing" it would address something the caller did not name.
+ *
+ * Deliberately NOT used by `agent_send`: there `@parent` is a route, and
+ * stripping its `@` would turn the upward corridor into a child named "parent".
+ */
+export function stripIdRef(raw: string): string {
+	return raw.trim().replace(/^@/, "");
+}
+
 /** LLM-visible sender prefix: "[from max] " (root session: ""). */
 export function formatFrom(from: string): string {
 	return from ? `[from ${from}] ` : "";

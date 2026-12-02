@@ -195,6 +195,12 @@ const NAMES = [
 ];
 
 /** Deterministic-ish random pick; re-rolled by the caller on collision. */
+/** The pool itself, exported so a test can hold it to the shape every id must
+ *  satisfy (session-identity.ts re-validates what it reads back off disk). A
+ *  name that fails that shape would still be handed out here and then silently
+ *  ignored the next time its session is resumed. */
+export const AGENT_NAMES: readonly string[] = NAMES;
+
 export function randomAgentName(used: ReadonlySet<string>): string {
 	const pick = () => NAMES[Math.floor(Math.random() * NAMES.length)] ?? "agent";
 	let name = pick();
