@@ -46,7 +46,10 @@ export class AgentWidget {
 			title: agentTitle(agent.agentId, agent.label),
 			startedAt: agent.startedAt,
 			status,
-			rows: activityToRows(agent.getLatestActivity()),
+			// idle means there is no live output right now — a fragment left over
+			// from before the pause reads as current work, which is the opposite of
+			// what the row is saying. The name row still carries addressability.
+			rows: status === "idle" ? [] : activityToRows(agent.getLatestActivity()),
 		});
 	}
 
@@ -63,12 +66,17 @@ export class AgentWidget {
 		/** Direct parent's agent id — absent when the reporter predates the field. */
 		parentId?: string;
 	}): void {
+		const idle = agent.status === "idle";
 		this.widget.upsert({
 			id: agent.agentId,
 			title: agentTitle(agent.agentId, agent.label),
 			startedAt: agent.startedAt,
-			status: agent.status === "idle" ? "idle" : "running",
+			status: idle ? "idle" : "running",
 			indent: agent.indent,
+			// Same rule as add(): a descendant reported idle keeps its activity
+			// lines from the running phase otherwise, because upsert() only replaces
+			// rows it is given. Empty is explicit here — undefined would keep them.
+			...(idle ? { rows: [] } : {}),
 		});
 	}
 
@@ -81,6 +89,12 @@ export class AgentWidget {
 
 	/** Update one row's status in place (idle ⇄ running for persistent agents). */
 	setStatus(agentId: string, status: WidgetStatus): void {
+		// Going idle drops the live-output line: it describes work that is not
+		// running any more, so keeping it shows the reader something that is both
+		// stale and misleading. Cleared here, at the data layer, rather than in the
+		// renderer: waking the agent must not flip the old text back on before it
+		// has produced anything new.
+		if (status === "idle") this.widget.updateRows(agentId, []);
 		this.widget.updateStatus(agentId, status);
 	}
 
