@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentTitle, atId, titleFrom } from "../views.js";
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { agentTitle, atId, spawnVerb, spawnView, titleFrom } from "../views.js";
+
+// Fold hints render through keyHint, which reads the real global theme.
+initTheme("dark");
 
 test("atId adds @ exactly once", () => {
 	assert.equal(atId("max"), "@max");
@@ -25,4 +29,92 @@ test("titleFrom never renders @@ (double-prefix regression)", () => {
 
 test("agentTitle: @id — label (widget rows and notification cards share it)", () => {
 	assert.equal(agentTitle("max", "check CI"), "@max — check CI");
+});
+
+// ── spawn card wording: a resume continues, it does not start ──────────
+test("spawnVerb: resume words, and the plain ones unchanged", () => {
+	assert.equal(spawnVerb(true, "ing"), "Resuming");
+	assert.equal(spawnVerb(true, "ed"), "Resumed");
+	assert.equal(spawnVerb(false, "ing"), "Starting");
+	assert.equal(spawnVerb(false, "ed"), "Started");
+});
+
+/** Real ANSI keeps pi-tui's width measurement honest; the assertions look for
+ *  plain substrings, ours are wrapped but not altered. */
+const theme = new Proxy(
+	{},
+	{
+		get:
+			(_, key) =>
+			(...args: string[]) =>
+				key === "fg" || key === "bg"
+					? `${args[1]}`
+					: key === "bold"
+						? `${args[0]}`
+						: key === "italic"
+							? `${args[0]}`
+							: String(key),
+	},
+) as never;
+
+const options = { expanded: false } as never;
+
+/** The RenderContext pi hands a tool renderer (structural; only these are read). */
+const runtime = (over: Record<string, unknown> = {}): never =>
+	({
+		args: { label: "counter", prompt: "check CI" },
+		state: {},
+		toolCallId: "t1",
+		invalidate: (): void => {},
+		lastComponent: undefined,
+		cwd: "/tmp",
+		executionStarted: true,
+		argsComplete: true,
+		isPartial: false,
+		expanded: false,
+		showImages: false,
+		isError: false,
+		...over,
+	}) as never;
+
+/** The resume flag is the argument itself — nothing is copied into details. */
+const args = (resumed: boolean): never =>
+	({ label: "counter", prompt: "ci", ...(resumed ? { resume: "/tmp/session.jsonl" } : {}) }) as never;
+
+/** While running, the call owns the header (and its status word). */
+function processingHeader(resumed: boolean): string {
+	const ctx = runtime({ args: args(resumed), isPartial: true, state: { startedAt: Date.now() } });
+	const text = spawnView.renderCall(args(resumed), theme, ctx).render(120).join("\n");
+	// Terminal render stops the clock-driver this call started.
+	spawnView.renderResult({ details: { label: "counter" } } as never, options, theme, ctx);
+	return text;
+}
+
+function settledHeader(resumed: boolean): string {
+	const ctx = runtime({ args: args(resumed) });
+	return spawnView
+		.renderResult({ details: { label: "counter" } } as never, options, theme, ctx)
+		.render(120)
+		.join("\n");
+}
+
+test("a resume says resuming…, a fresh spawn still says starting…", () => {
+	assert.match(processingHeader(true), /resuming\u2026/);
+	assert.match(processingHeader(false), /starting\u2026/);
+});
+
+test("a settled resume says resumed, a fresh spawn still says started", () => {
+	assert.match(settledHeader(true), /resumed/);
+	assert.doesNotMatch(settledHeader(true), /started/);
+	assert.match(settledHeader(false), /started/);
+	assert.doesNotMatch(settledHeader(false), /resumed/);
+});
+
+test("a failure is still 'start failed' — the resume wording is about a good path", () => {
+	const ctx = runtime({ args: args(true) });
+	const text = spawnView
+		.renderResult({ details: { label: "counter", error: "session not found" } } as never, options, theme, ctx)
+		.render(120)
+		.join("\n");
+	assert.match(text, /start failed/);
 });

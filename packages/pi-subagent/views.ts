@@ -41,6 +41,15 @@ export function titleFrom(ctx: { result?: { data?: unknown }; args?: unknown }, 
 	return label ?? (id ? atId(String(id)) : "");
 }
 
+/** `Starting`/`Started` or `Resuming`/`Resumed` — a resume continues a session
+ *  someone already knows by name, so saying "started" would read like a fresh
+ *  agent behind a recycled id. One source for the card's three moments (progress
+ *  line, settled line, result text) and the tail word, which lowercases it. */
+export function spawnVerb(resumed: boolean, tense: "ing" | "ed"): string {
+	if (resumed) return tense === "ing" ? "Resuming" : "Resumed";
+	return tense === "ing" ? "Starting" : "Started";
+}
+
 export const spawnView = createToolView<Record<string, unknown>, SubagentDetails>({
 	name: "agent_spawn",
 	title: (ctx) => {
@@ -49,15 +58,19 @@ export const spawnView = createToolView<Record<string, unknown>, SubagentDetails
 	},
 	tail: (ctx) => {
 		if (ctx.status === "error") return "start failed";
+		// Read from the arguments, not from `details`: a flag copied into every
+		// result is one more thing a path can forget to set.
+		const resumed = Boolean((ctx.args as { resume?: unknown } | undefined)?.resume);
 		if (ctx.status === "processing") {
 			// starting… while nothing has streamed yet, working… once the
 			// agent is actually producing activity.
 			const d = ctx.result?.data;
-			return d?.events?.length ? "working\u2026" : "starting\u2026";
+			if (d?.events?.length) return "working\u2026";
+			return `${spawnVerb(resumed, "ing").toLowerCase()}\u2026`;
 		}
 		// Completed: the spawn only ever hands back an id — the work itself
 		// continues and the widget tracks it until the notification lands.
-		return "started";
+		return spawnVerb(resumed, "ed").toLowerCase();
 	},
 	meta: (ctx) => {
 		const d = ctx.result?.data;
