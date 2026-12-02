@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.9.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.8.0...pi-subagent-v1.9.0) (2026-12-02)
+
+
+### Features
+
+* **pi-subagent:** an agent keeps its id when its session is resumed ([192c821](https://github.com/everyx/pi-extensions/commit/192c8211c93bdd1e92994496b0d0bf00a82993c8))
+* **pi-subagent:** keep running agents alive across a reload ([9fb2e0c](https://github.com/everyx/pi-extensions/commit/9fb2e0cdb070db17b8f017ee1c5ea212a6368827))
+
+
+### Bug Fixes
+
+* **pi-subagent:** end the live tree when its conversation ends ([b994d52](https://github.com/everyx/pi-extensions/commit/b994d528b29e219fac640ca9c7a8e656aa1e5b1c))
+* **pi-subagent:** keep reload-era callbacks off the dead extension handle ([3f5b5c7](https://github.com/everyx/pi-extensions/commit/3f5b5c730696e53ce265113bda79456a102365bb))
+* **pi-subagent:** let a resident grandchild go idle on the root's rows ([4e48147](https://github.com/everyx/pi-extensions/commit/4e48147f28aec5684e7dc4882b4a7d1b0d663fe4))
+* **pi-subagent:** stop an idle agent from showing its last output line ([a07ea4d](https://github.com/everyx/pi-extensions/commit/a07ea4d919fc33e1e08496ee68e1c540178b503a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.4.0
+
 ## [1.8.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.7.0...pi-subagent-v1.8.0) (2026-10-31)
 
 

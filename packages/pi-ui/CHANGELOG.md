@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.3.0...pi-ui-v1.4.0) (2026-12-02)
+
+
+### Features
+
+* **pi-ui:** let a status widget follow its host across a reload ([d784fd8](https://github.com/everyx/pi-extensions/commit/d784fd837c04b683f6999845f92fa6afd82cca18))
+
 ## [1.3.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.2.0...pi-ui-v1.3.0) (2026-10-20)
 
 
