@@ -33,6 +33,10 @@ export interface RegisteredAgent {
 	readonly thinking?: string;
 	/** Resident after completion (idle) — explicit opt-in; complete() keeps it. */
 	readonly persistent?: boolean;
+	/** When this agent started. Reported up with a status change, so the row
+	 *  above shows a real elapsed time even if it has to build the row from that
+	 *  report. Optional: a fake in a test does not have to carry one. */
+	readonly startedAt?: number;
 	/** Deliver one in-tree message to this agent (AgentProcess.sendMessage). */
 	sendMessage?: (text: string) => Promise<boolean>;
 	stoppedByControl: boolean;

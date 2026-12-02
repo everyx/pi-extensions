@@ -28,6 +28,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { LiveTree } from "./live-tree.js";
 import type { PendingReports } from "./pending.js";
 import type { AgentRegistry } from "./registry.js";
+import type { TreeTelemetry } from "./tree-display.js";
 import type { AgentWidget } from "./widget.js";
 
 /** The narrow handle tree telemetry and @parent messages go out through. */
@@ -40,6 +41,10 @@ export interface SubagentState {
 	registry: AgentRegistry;
 	/** Who is alive under whom — the drain rule's source of truth. */
 	liveTree: LiveTree;
+	/** This process's upward telemetry (nested spawns). On the shared state
+	 *  because two seams need it: the spawn closure and the registry's status
+	 *  callback, which is module-level like widgetSurface. */
+	tree: TreeTelemetry;
 	/** TUI surfaces, created lazily; they own the rows and survive by rebinding. */
 	widget: AgentWidget | null;
 	pending: PendingReports | null;

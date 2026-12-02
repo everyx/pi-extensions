@@ -40,7 +40,7 @@ import { Type } from "typebox";
 import { AgentProcess, canDelegate, childEnv, readDepth, resumePathError } from "./agent-process.js";
 import { deliverNotification, finishFailedWake, notifyWake, redeliverReport } from "./completion.js";
 import { TOOL_COPY } from "./copy.js";
-import { type AgentActivity, type AgentTreeEvent, MSG_STATUS_KEY, TREE_STATUS_KEY } from "./event-interpret.js";
+import { MSG_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
 import { resolveModel } from "./model.js";
@@ -51,7 +51,7 @@ import { AgentRegistry, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
 import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
-import { createSubtreeDisplay } from "./tree-display.js";
+import { completionReport, createSubtreeDisplay, createTreeTelemetry } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
 import { atId, sendView, spawnView, stopView } from "./views.js";
 import { AgentWidget } from "./widget.js";
@@ -167,7 +167,28 @@ function widgetSurface(): WidgetSurface {
 			if (!w) return;
 			for (const id of ids) w.remove(id, id === agentId ? result : "stopped");
 		},
-		setStatus: (agentId, status) => w?.setStatus(agentId, status),
+		setStatus: (agentId, status) => {
+			w?.setStatus(agentId, status);
+			// A resident agent's row outlives its turn, so a status change is news
+			// for the tree above: idle when the turn ended, running when a message
+			// woke it. Only agents we still track — a row for one we let go is not a
+			// state change anyone should hear about (and `add` would invent one).
+			//
+			// No conversation generation here, unlike every other long-lived path,
+			// because of two facts that hold today: a root (`hasParent === false`)
+			// returns on the first line of `add`, so its `tracked` never fills; and
+			// the only process that does report upward is an rpc child, which cannot
+			// switch sessions — its parent only ever sends prompt/steer/get_*. If rpc
+			// children ever gain `new_session` (today only a third-party command can
+			// reach `ctx.reload()`), this must take the same `convGen` as
+			// `ownedByConversation`, or an old conversation's rows would be reported
+			// into the next one.
+			const agent = s.registry.lookup(agentId);
+			// The real start time, not `Date.now()`: a row that has to be built from
+			// this report would otherwise show (0.0s) — a wrong number that today
+			// only goes unnoticed because an existing row keeps its own.
+			if (agent) s.tree.add({ agentId, label: agent.label, startedAt: agent.startedAt ?? Date.now() }, status);
+		},
 		dispose: () => w?.dispose(),
 	};
 }
@@ -186,49 +207,6 @@ export function treeWidget(): AgentWidget | undefined {
 }
 
 // ─── Tool parameter schemas ──────────────────────────────
-
-/**
- * Tree telemetry (nested agents): a sub-agent's own spawns are invisible to
- * the user — the only TUI is the root session's. Every node reports ALL its
- * spawns upward over the same setStatus transport as @parent messages;
- * intermediate nodes forward verbatim (depth + 1). Only the root applies
- * them, as widget rows at the forwarded depth (SPEC: 显示面统一规则).
- */
-function createTreeTelemetry(hasParent: boolean) {
-	/** Ids reported as added — guards activity/remove so unknown ids never
-	 *  emit telemetry. */
-	const tracked = new Set<string>();
-	const report = (event: AgentTreeEvent) => shared().ui?.setStatus(TREE_STATUS_KEY, JSON.stringify(event));
-	return {
-		report,
-		add(agent: { agentId: string; label: string; startedAt: number }, status: "running" | "idle"): void {
-			if (!hasParent) return;
-			tracked.add(agent.agentId);
-			// `parent` is my own id: I am the direct parent of every child I spawn.
-			// Forwarding nodes pass the event through verbatim, so the link stays
-			// anchored at the real parent however deep the chain runs.
-			report({
-				op: "add",
-				id: agent.agentId,
-				label: agent.label,
-				startedAt: agent.startedAt,
-				depth: 1,
-				status,
-				parent: MY_AGENT_ID,
-			});
-		},
-		activity(agent: { agentId: string; getLatestActivity(): AgentActivity | undefined }): void {
-			if (!tracked.has(agent.agentId)) return;
-			const activity = agent.getLatestActivity();
-			if (!activity) return;
-			report({ op: "activity", id: agent.agentId, activity });
-		},
-		remove(agentId: string, status: "done" | "failed" | "stopped"): void {
-			if (!tracked.delete(agentId)) return;
-			report({ op: "remove", id: agentId, status });
-		},
-	};
-}
 
 /** agent_spawn tool params (schema static shape). */
 interface SpawnParams {
@@ -441,6 +419,7 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 		pi,
 		registry,
 		liveTree: createLiveTree(),
+		tree: createTreeTelemetry(HAS_PARENT, MY_AGENT_ID),
 		widget: null,
 		pending: null,
 		ui: undefined,
@@ -482,7 +461,7 @@ export default function (pi: ExtensionAPI) {
 	// Tree telemetry for this node's own children (up-report) and forwarding
 	// of deeper events. Lives at extension scope: the tracked-set must span
 	// executes (a background child reports activity long after its execute returned).
-	const tree = createTreeTelemetry(HAS_PARENT);
+	const tree = s.tree;
 
 	// ── agent_spawn ────────────────────────────────────
 	// No delegation tool at the depth cap: the capability is absent, not merely
@@ -657,14 +636,11 @@ export default function (pi: ExtensionAPI) {
 												// that is an ordering accident, not a guarantee — this is the
 												// check that already knows if shutdown's shape ever changes.
 												if (shared().convGen !== gen) return;
-												tree.remove(
-													a.agentId,
-													completion.status === "completed"
-														? "done"
-														: completion.status === "failed"
-															? "failed"
-															: "stopped",
-												);
+												// What to report is a decision (tree-display.ts); this is
+												// the only place that applies it.
+												const report = completionReport(a, completion);
+												if (report.op === "add") tree.add(a, report.status);
+												else tree.remove(a.agentId, report.status);
 												// Nothing awaits this closure's body (the library calls it and
 												// moves on), so an async rejection here has no catcher by
 												// construction — it would surface as an uncaught crash.

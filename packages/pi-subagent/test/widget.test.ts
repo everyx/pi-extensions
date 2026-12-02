@@ -100,6 +100,20 @@ describe("AgentWidget — an idle agent shows no live output", () => {
 		assert.doesNotMatch(registered, /bash: pnpm test/);
 	});
 
+	it("a later report does not reset the row's start time", () => {
+		// Every status change is reported again, and each report carries a
+		// startedAt. The row keeps the one it was created with — otherwise a
+		// resident agent's duration would restart on every wake and idle flip.
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		const first = Date.now() - 60_000;
+		w.addNested({ agentId: "kid", label: "scan", startedAt: first, indent: 1, status: "running" });
+		w.addNested({ agentId: "kid", label: "scan", startedAt: Date.now(), indent: 1, status: "running" });
+
+		const elapsed = Number(/\((\d+)\.\d+s\)/.exec(lines().join("\n"))?.[1]);
+		assert.ok(elapsed >= 59, `elapsed still counts from the first report, got ${elapsed}s`);
+	});
+
 	it("the same rule holds for a nested descendant reported idle", () => {
 		const { ui, lines } = capture();
 		const w = new AgentWidget(ui);
