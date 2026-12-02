@@ -13,6 +13,8 @@
  *   spawn-session.ts  — spawn lifecycle (fg/bg/persistent) + outcome classification (tested)
  *   tree-anchor.ts    — where a tree event lands: forward or widget (tested)
  *   tree-display.ts   — subtree display anchor: fold / forward / widget (显示面统一规则)
+ *   completion.ts     — handing a report to the conversation that owns it
+ *                       (deliverNotification / notifyWake / finishFailedWake)
  *   notification.ts   — completion-notification payloads (notifyCompletion)
  *   pending.ts        — queued-report lines: a notification that pi has not
  *                       delivered yet (tested)
@@ -35,26 +37,20 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	type AgentCompletion,
-	AgentProcess,
-	canDelegate,
-	childEnv,
-	readDepth,
-	resumePathError,
-} from "./agent-process.js";
+import { AgentProcess, canDelegate, childEnv, readDepth, resumePathError } from "./agent-process.js";
+import { deliverNotification, finishFailedWake, notifyWake, redeliverReport } from "./completion.js";
 import { TOOL_COPY } from "./copy.js";
 import { type AgentActivity, type AgentTreeEvent, MSG_STATUS_KEY, TREE_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
 import { resolveModel } from "./model.js";
-import { NOTIFICATION_CUSTOM_TYPE, type NotificationAgent, notifyCompletion } from "./notification.js";
-import { type PendingReport, PendingReports } from "./pending.js";
+import { NOTIFICATION_CUSTOM_TYPE } from "./notification.js";
+import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom } from "./protocol.js";
 import { AgentRegistry, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
-import { readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
+import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
 import { createSubtreeDisplay } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
 import { atId, sendView, spawnView, stopView } from "./views.js";
@@ -389,53 +385,12 @@ async function handleMessage(
 	}
 }
 
-/**
- * Hand a completion notification to pi and show it as queued until its card
- * lands. The two are one delivery: pending.ts owns why the gap exists, pi
- * owns when it closes (message_end).
- *
- * Module-independent on purpose: this outlives the extension instance that
- * created it (an agent's completion, a settled run's retry), so it reads the
- * live handle from the shared state instead of capturing one — a captured
- * handle throws "extension ctx is stale" after a reload, and an uncaught
- * throw out of a timer takes the host process with it.
- *
- * Takes the narrow `NotificationAgent` rather than the live process: a
- * retried report may be handed to pi long after the agent is gone.
- */
-function deliverNotification(agent: NotificationAgent, completion: AgentCompletion): void {
-	const s = shared();
-	if (!s.pi) {
-		// Between a reload's shutdown and its successor: the child finished, no
-		// instance can speak yet. Replay on adoption rather than drop the report.
-		s.deferred.push(() => deliverNotification(agent, completion));
-		return;
-	}
-	s.pending?.add(agent, completion);
-	notifyCompletion(s.pi, agent, completion);
-}
-
-/**
- * Re-hand a report that never landed. Same stale-handle rule as
- * deliverNotification — read the live handle, defer while nobody owns the
- * state — but only the delivery half: this report's queued line is already on
- * screen (that is why it is being retried), and queueing it again would leave
- * a second line that no card can ever settle.
- */
-function redeliverReport(report: PendingReport): void {
-	const s = shared();
-	if (!s.pi) {
-		s.deferred.push(() => redeliverReport(report));
-		return;
-	}
-	notifyCompletion(s.pi, report.agent, report.completion);
-}
-
 /** Inbound messages (a child addresses @parent, forwards a sibling's message,
  *  or reports an unroutable target) land here from its rpc event stream and
  *  re-enter the router on this hop. Same reload rule as deliverNotification. */
-function onChildMessage(msg: AgentMessage): void {
+export function onChildMessage(msg: AgentMessage): void {
 	const s = shared();
+	if (s.ended) return; // the conversation that could route this is gone
 	if (!s.pi) {
 		s.deferred.push(() => onChildMessage(msg));
 		return;
@@ -470,6 +425,9 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 	const parked = readState();
 	if (parked) {
 		parked.pi = pi;
+		// A successor (reload) or a new session's instance (new/resume/fork):
+		// either way this state has an owner again, so deliveries are allowed.
+		parked.ended = false;
 		return parked;
 	}
 	// Both seams read the state through `shared()` at call time, so they can be
@@ -489,6 +447,8 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 		deferred: [],
 		adopted: true,
 		detachGen: 0,
+		ended: false,
+		convGen: 0,
 	};
 	writeState(s);
 	return s;
@@ -600,70 +560,63 @@ export default function (pi: ExtensionAPI) {
 				// Short human-name id (max, zoe…) — the LLM-facing reference. No tree
 				// structure: agents address only ids they were given, hop by hop.
 				const agentId = registry.nextAgentId();
-				// Wake-turn ending → completion notification. The assembly is
-				// identical for both endings except status/output-default.
-				const notifyWake = async (status: "completed" | "failed"): Promise<void> => {
-					const [output, stats] = await Promise.all([agent.lastOutput(), agent.getStats()]);
-					deliverNotification(agent, {
-						status,
-						output: output || (status === "failed" ? "Follow-up turn failed (model API error)." : output),
-						stats: {
-							tokens: stats?.tokens ?? 0,
-							toolUses: stats?.toolUses ?? 0,
-							durationMs: Date.now() - agent.startedAt,
-						},
-						sessionPath: agent.sessionPath,
-						sessionId: agent.sessionId,
-					});
-				};
 				const live = createLiveChannels({
 					// getWidget, not widget: the widget is created on first use, so a
 					// captured reference would be null for every update before that.
 					surfaces: { getWidget: () => shared().widget ?? undefined, tree },
 				});
 
-				const agent = new AgentProcess({
-					agentId,
-					cwd: ctx.cwd,
-					model: resolved.model,
-					thinking: params.thinking ?? pi.getThinkingLevel(),
-					tools: params.tools,
-					label,
-					sessionDir: SUBAGENT_SESSION_DIR,
-					resumeSessionPath: resume,
-					timeoutMs: params.timeoutMs,
-					// Resident after completion (idle, zero token) — explicit opt-in.
-					persistent: params.persistent,
-					// Identity for in-tree messaging: PI_SUBAGENT_AGENT_ID marks this
-					// process as a child (agent_send is registered on every instance).
-					env: childEnv(agentId, MY_DEPTH),
-					// Child→parent messages re-enter the router on this hop. Tree telemetry
-					// from deeper spawns forwards up (depth + 1) or lands on the root widget.
-					onMessage: onChildMessage,
-					onTreeEvent: (event) => subtree.onTreeEvent(event),
-					// A wake finished. Completed: its output must reach this spawner's
-					// context — symmetric with the first-completion notification, an
-					// agent_send "delivered" alone would leave the answer unread.
-					// Deliberate stops stay silent (stoppedByControl). A failed
-					// follow-up is reported (abnormal end) then cleaned up.
-					onIdle: (outcome) => {
-						if (outcome === "completed") {
-							if (!agent.stoppedByControl) {
-								void notifyWake("completed").catch(() => {}); // best-effort: must not crash the host
+				// The conversation this agent belongs to. Every callback it holds is
+				// bound to it: a switch does not wait for the child's last bytes, so a
+				// late event must find itself orphaned rather than write into the state
+				// a successor has already adopted.
+				const gen = shared().convGen;
+				const agent = new AgentProcess(
+					ownedByConversation(gen, {
+						agentId,
+						cwd: ctx.cwd,
+						model: resolved.model,
+						thinking: params.thinking ?? pi.getThinkingLevel(),
+						tools: params.tools,
+						label,
+						sessionDir: SUBAGENT_SESSION_DIR,
+						resumeSessionPath: resume,
+						timeoutMs: params.timeoutMs,
+						// Resident after completion (idle, zero token) — explicit opt-in.
+						persistent: params.persistent,
+						// Identity for in-tree messaging: PI_SUBAGENT_AGENT_ID marks this
+						// process as a child (agent_send is registered on every instance).
+						env: childEnv(agentId, MY_DEPTH),
+						// Child→parent messages re-enter the router on this hop. Tree telemetry
+						// from deeper spawns forwards up (depth + 1) or lands on the root widget.
+						onMessage: onChildMessage,
+						onTreeEvent: (event) => subtree.onTreeEvent(event),
+						// A wake finished. Completed: its output must reach this spawner's
+						// context — symmetric with the first-completion notification, an
+						// agent_send "delivered" alone would leave the answer unread.
+						// Deliberate stops stay silent (stoppedByControl). A failed
+						// follow-up is reported (abnormal end) then cleaned up.
+						onIdle: (outcome) => {
+							if (outcome === "completed") {
+								if (!agent.stoppedByControl) {
+									void notifyWake(agent, "completed", gen).catch(() => {}); // best-effort: must not crash the host
+								}
+								registry.markIdle(agentId);
+								return;
 							}
-							registry.markIdle(agentId);
-							return;
-						}
-						void notifyWake("failed")
-							.then(() => tree.remove(agentId, "failed"))
-							.then(() => registry.stopAndRemove(agentId))
-							.catch(() => {}); // best-effort: a cleanup failure must not crash the host
-					},
-					// Where live output goes lives in live-output.ts: the widget row and
-					// the tree telemetry hear about every update.
-					onDelta: (delta) => live.onDelta(agent, delta),
-					onActivityChange: (activity) => live.onActivity(agent, activity),
-				});
+							// The report and the cleanup both wait on a round-trip to the
+							// child, so both re-check the generation (completion.ts).
+							void finishFailedWake(agent, gen, {
+								removeRow: (id) => tree.remove(id, "failed"),
+								stop: (id) => registry.stopAndRemove(id),
+							}).catch(() => {}); // best-effort: a cleanup failure must not crash the host
+						},
+						// Where live output goes lives in live-output.ts: the widget row and
+						// the tree telemetry hear about every update.
+						onDelta: (delta) => live.onDelta(agent, delta),
+						onActivityChange: (activity) => live.onActivity(agent, activity),
+					}),
+				);
 
 				// Lifecycle lives in spawn-session.ts — this switch only formats
 				// outcomes into tool results; classification rules are table-tested
@@ -698,6 +651,12 @@ export default function (pi: ExtensionAPI) {
 											live: s.liveTree,
 											onHeld: () => registry.markIdle(a.agentId),
 											finish: () => {
+												// Second lock, redundant today: a released waiter runs in a
+												// microtask off shutdown, while `ended` is still true, so the
+												// delivery gates would drop this report anyway. Kept because
+												// that is an ordering accident, not a guarantee — this is the
+												// check that already knows if shutdown's shape ever changes.
+												if (shared().convGen !== gen) return;
 												tree.remove(
 													a.agentId,
 													completion.status === "completed"
@@ -706,7 +665,10 @@ export default function (pi: ExtensionAPI) {
 															? "failed"
 															: "stopped",
 												);
-												registry.complete(a as AgentProcess, completion);
+												// Nothing awaits this closure's body (the library calls it and
+												// moves on), so an async rejection here has no catcher by
+												// construction — it would surface as an uncaught crash.
+												void registry.complete(a as AgentProcess, completion).catch(() => {});
 											},
 										}),
 									)
@@ -908,6 +870,7 @@ export default function (pi: ExtensionAPI) {
 	// is the only evidence, and it is enough to retry.
 	pi.on("agent_settled", async () => {
 		const settledAt = Date.now();
+		const gen = shared().convGen;
 		// Deferred: pi hands settle-time messages to the model immediately after
 		// this event, and re-sending ahead of that would report the same result
 		// twice. One turn of the event loop is too early; this is not.
@@ -916,6 +879,11 @@ export default function (pi: ExtensionAPI) {
 		// rather than capturing `pi` — a stale handle throws, and the throw would
 		// be uncaught.
 		setTimeout(() => {
+			// Second lock, redundant today: the shutdown that ends a conversation also
+			// disposes `pending`, and the settle-time filter drops older entries — two
+			// accidents that happen to be enough. This is what ties the timer to a
+			// conversation on purpose rather than by luck.
+			if (shared().convGen !== gen) return;
 			shared().pending?.undelivered(settledAt, redeliverReport);
 		}, REDELIVERY_DELAY_MS);
 	});
@@ -991,10 +959,30 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 
+		// Before stopping anything: this conversation is over, so its completions
+		// must die with it. Stopping an agent runs its finish chain (a held agent's
+		// waiter is released by liveTree.clear() below), and that chain would
+		// otherwise notify a runner pi has already invalidated.
+		const s = shared();
+		s.ended = true;
+		s.pi = null;
+		// The next conversation gets its own generation: callbacks born in this one
+		// (a child's last stdout bytes, a held agent's finish chain, a pending
+		// retry) must not act on state that has since been adopted and reset.
+		s.convGen++;
+
 		// Graceful stop of every tracked agent. Children exit on their own
 		// (stdin EOF → rpc shutdown) even if the parent dies first, because
 		// the pipe closes — no tmux, no disk cleanup, no signals.
 		await registry.shutdown();
+		// The tree outlives the module (state.ts) but must not outlive the
+		// conversation: a session switch keeps this process running, so nothing
+		// will ever report the removals for the agents that just died with it.
+		// Left alone, their ids stay "alive" for the next session and every
+		// whenDrained() waiter keeps a dead subtree awake, forever. Reload is the
+		// opposite case: its agents are still running and the successor keeps
+		// draining the same tree, so that branch must not come here.
+		shared().liveTree.clear();
 		shared().pending?.dispose();
 	});
 }

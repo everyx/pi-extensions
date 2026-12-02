@@ -32,6 +32,11 @@ export interface LiveTree {
 	/** Resolve once nothing is nested under `agentId` any more — immediately
 	 *  when it already has none, and also when the agent itself is gone. */
 	whenDrained(agentId: string): Promise<void>;
+	/** End this tree's lifetime: every waiter resolves, every id is forgotten.
+	 *  For the end of a CONVERSATION in a process that stays alive (a session
+	 *  switch), where nothing can ever report the removals that would otherwise
+	 *  drain these waiters. */
+	clear(): void;
 	/** Live ids, for tests and diagnostics. */
 	liveIds(): string[];
 }
@@ -107,6 +112,15 @@ export function createLiveTree(): LiveTree {
 		whenDrained(agentId) {
 			if (!live.has(agentId) || !hasLiveDescendants(agentId)) return Promise.resolve();
 			return new Promise((resolve) => waiters.set(agentId, resolve));
+		},
+		clear() {
+			// Resolve before forgetting: a waiter whose descendants died with the
+			// conversation has no remove() coming, so nothing else would ever wake
+			// it, and the promise plus its closure would be held forever.
+			for (const resolve of waiters.values()) resolve();
+			waiters.clear();
+			live.clear();
+			parentOf.clear();
 		},
 		liveIds() {
 			return [...live];
