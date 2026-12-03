@@ -32,7 +32,7 @@
 	},
 	"dependencies": {
 		"@everyx/pi-ui": "workspace:*",
-		"@firecrawl/anydoc": "^0.2.4"
+		"@firecrawl/anydoc": "^0.2.5"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "catalog:",
