@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.0](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.3.1...pi-web-tools-v1.4.0) (2026-12-03)
+
+
+### Features
+
+* **pi-web-tools:** show the renderer's warning instead of dropping it ([7462841](https://github.com/everyx/pi-extensions/commit/7462841f3512c6c7a8ae9d259634b2342381f54e))
+
+
+### Bug Fixes
+
+* **pi-web-tools:** read a firecrawl 429 before spending the keyed pool ([e6625db](https://github.com/everyx/pi-extensions/commit/e6625db40db165c3a18d0ebcf21b08550d4c3cb1))
+* **pi-web-tools:** stop paying for firecrawl's index-content snippets ([afbe347](https://github.com/everyx/pi-extensions/commit/afbe34716fd2392aa33dc92dcfad329887efe81a))
+
 ## [1.3.1](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.3.0...pi-web-tools-v1.3.1) (2026-12-02)
 
 
