@@ -251,13 +251,16 @@ Accept-Language: en-US,en;q=0.9
     剩不足 5s 就不再起下一个。没有这一条，三个慢供应商串起来能把一次失败变成几分钟。
   - **顺序 = 可用性**：无 key 的 firecrawl 在前，需 key 的 tinyfish 在后（后者
     `available()` 为假就直接跳过，不浪费一次 401 往返）。
-  - **匿名访问 Firecrawl REST 是事实，不是承诺**（2026-11-03 复核）：官方文档只
-    写了 `Authorization: Bearer`，没声明 keyless 层。实测：无 Authorization → 200；
-    无效 key → 401 `Invalid token` —— 说明匿名与鉴权是两条真实不同的路径，而不是
-    「没带 key 就当无鉴权」。同一套 keyless 早就在搜索通道里跑着（`/v2/search`）。
-    但**接口没承诺**，所以：任何非 2xx（含 401/403）都只让这一跳失败、继续下一个
-    渲染器，并把原因记进 `details.rendererFailures`；万一匿名被关，卡上会写
-    `firecrawl: HTTP 401`，而不是又一次静默变成「没有内容」。
+  - **匿名访问 Firecrawl REST 是事实，不是承诺**（2026-12-03 复核）：官方文档已有
+    独立章节声明 keyless 覆盖 `/v2/scrape`、`/v2/search`、`/v2/parse`，限额是
+    「per IP per day，requests 与 credits 双上限」，具体数字不公布（"vary with
+    demand"）。但 2026-11-25 上游 PR #6058 把 auth / keyless / billing 整块搬出了
+    开源仓库（标记 `Downstream-Sync: required`，开源侧的默认实现是无条件放行、
+    不计费）——**能力写在文档里，实现看不见了**，配额随时可以不用改公开代码就收紧。
+    所以判据不变：任何非 2xx（含 401/403）都只让这一跳失败、继续下一个渲染器，并把
+    原因记进 `details.rendererFailures`；万一匿名被关，卡上会写 `firecrawl: HTTP 401`，
+    而不是又一次静默变成「没有内容」。附带一条实测：`Authorization: Bearer` 后跟
+    空串会被 401 `Token missing` 拒，无 key 时**整个头不设**。
   - **排队也算预算，而且排队能被取消**：限流器是串行队列，光在「拿到槽位后」看表
     只保证不发过期请求，不保证等待本身有上界。所以 `runBefore(fn, {deadline, signal})`
     让**队列中的**任务在超时或调用取消时立刻以 `null` 退出队列 —— 45s 是整条渲染链的
