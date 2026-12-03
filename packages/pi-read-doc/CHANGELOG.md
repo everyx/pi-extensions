@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.3](https://github.com/everyx/pi-extensions/compare/pi-read-doc-v1.1.2...pi-read-doc-v1.1.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **pi-read-doc:** take anydoc 0.2.5 for its table-header fix ([1960565](https://github.com/everyx/pi-extensions/commit/19605657eee7346d10a1af851dab629a79e973a2))
+
 ## [1.1.2](https://github.com/everyx/pi-extensions/compare/pi-read-doc-v1.1.1...pi-read-doc-v1.1.2) (2026-12-02)
 
 
