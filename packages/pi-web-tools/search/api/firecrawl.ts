@@ -78,6 +78,10 @@ async function searchOnce(
 			: params.query;
 
 	const body: Record<string, unknown> = { query, limit: LIMIT };
+	// Without this the API defaults to returning page-body markdown in
+	// `description` instead of a SERP-style snippet (measured 2026-12-03: 10.8 KB
+	// vs 1.2 KB across 8 results).
+	body.highlights = false;
 	if (params.allowed_domains?.length) body.includeDomains = params.allowed_domains;
 	else if (params.blocked_domains?.length) body.excludeDomains = params.blocked_domains;
 	if (params.recency) body.tbs = recencyToTbs(params.recency);
@@ -116,15 +120,14 @@ async function searchOnce(
 				title?: string;
 				url?: string;
 				description?: string;
-				highlights?: string[];
 			}>;
 		};
 	};
 	return (payload.data?.web ?? [])
-		.filter((r): r is { title?: string; url: string; description?: string; highlights?: string[] } => !!r?.url)
+		.filter((r): r is { title?: string; url: string; description?: string } => !!r?.url)
 		.map((r) => ({
 			title: r.title || "",
 			url: r.url,
-			snippet: (r.highlights?.length ? r.highlights.join(" … ") : r.description) || "",
+			snippet: r.description || "",
 		}));
 }
