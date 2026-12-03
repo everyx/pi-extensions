@@ -37,6 +37,25 @@ function stubFetch(body: unknown, status = 200, capture: Capture = {}): void {
 	}) as typeof fetch;
 }
 
+/** Scripted responses, one per call — the multi-request cases (429 then
+ *  keyed retry) need to see each request's headers. */
+function stubSequence(
+	steps: Array<{ status: number; body?: unknown; text?: string; headers?: Record<string, string> }>,
+): Capture[] {
+	const calls: Capture[] = [];
+	globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+		const step = steps[Math.min(calls.length, steps.length - 1)] ?? steps[0];
+		calls.push({
+			url: String(input),
+			headers: (init?.headers ?? {}) as Record<string, string>,
+			body: String(init?.body ?? ""),
+		});
+		if (!step) return new Response("{}", { status: 500 });
+		return new Response(step.text ?? JSON.stringify(step.body ?? {}), { status: step.status, headers: step.headers });
+	}) as typeof fetch;
+	return calls;
+}
+
 describe("firecrawl fetch adapter", () => {
 	it("POSTs the url with markdown format, and sends no auth when keyless", () =>
 		withoutKey(async () => {
@@ -65,22 +84,61 @@ describe("firecrawl fetch adapter", () => {
 
 	it("escalates to the keyed pool when the keyless quota answers 429", () =>
 		withKey(async () => {
-			const seen: (string | undefined)[] = [];
-			globalThis.fetch = (async (_input: string | URL, init?: RequestInit) => {
-				const headers = (init?.headers ?? {}) as Record<string, string>;
-				seen.push(headers.Authorization);
-				const status = seen.length === 1 ? 429 : 200;
-				return new Response(JSON.stringify({ success: true, data: { markdown: "fine" } }), { status });
-			}) as typeof fetch;
+			const calls = stubSequence([
+				{ status: 429, body: { success: false, reason: "credits" } },
+				{ status: 200, body: { success: true, data: { markdown: "fine" } } },
+			]);
 
 			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
-			assert.deepEqual(seen, [undefined, "Bearer test-key"], "keyless first, then keyed");
+			assert.deepEqual(
+				calls.map((c) => c.headers?.Authorization),
+				[undefined, "Bearer test-key"],
+				"keyless first, then keyed",
+			);
 			assert.equal(rendered.content?.text, "fine");
+		}));
+
+	it("a busy-queue 429 fails this hop without spending the key", () =>
+		// Queue full is not quota: the keyed pool (shared with pi-read-doc's OCR
+		// credits) would be spent on the same refusal, and the walk proceeds.
+		withKey(async () => {
+			const calls = stubSequence([
+				{ status: 429, body: { success: false, error: "Queue full" } },
+				{ status: 200, body: { success: true, data: { markdown: "fine" } } },
+			]);
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.equal(calls.length, 1, "exactly one request");
+			assert.equal(calls[0]?.headers?.Authorization, undefined);
+			assert.equal(rendered.content, null, "the fuse can try the next renderer");
+			assert.match(rendered.reason ?? "", /rate limited/);
+		}));
+
+	it("a keyed 429 reports the rate limit and its Retry-After", () =>
+		withKey(async () => {
+			stubSequence([
+				{ status: 429, body: { success: false, reason: "requests" } },
+				{ status: 429, body: { success: false, error: "rate limit" }, headers: { "Retry-After": "7" } },
+			]);
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.match(rendered.reason ?? "", /retry after 7s/);
+			assert.doesNotMatch(rendered.reason ?? "", /quota|credits|daily/i);
+		}));
+
+	it("a 429 with a non-JSON body still yields a rate-limit reason", () =>
+		withoutKey(async () => {
+			// The parse must not throw: an unparseable 429 is still a 429.
+			stubSequence([{ status: 429, text: "<html><body>queue full</body></html>" }]);
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.equal(rendered.content, null);
+			assert.match(rendered.reason ?? "", /rate limited/);
 		}));
 
 	it("returns null instead of throwing when the renderer cannot deliver", () =>
 		withoutKey(async () => {
-			// 429 with no key to escalate to: quota is a fuse advance, not an error.
+			// 429 with no key to escalate to: a limit is a fuse advance, not an error.
 			stubFetch({ success: false, error: "rate limited" }, 429);
 			assert.equal((await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000)).content, null);
 

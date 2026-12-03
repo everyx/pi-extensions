@@ -3,9 +3,9 @@
  *
  * Two-stage quota strategy (SPEC: 免费层优先):
  *   1. keyless — free, per-IP daily caps (requests + credits), no header.
- *   2. keyed   — only after a keyless 429 and only when FIRECRAWL_API_KEY is
- *      set. The keyed pool is shared with pi-read-doc's OCR usage, so search
- *      touches it as rarely as possible.
+ *   2. keyed   — only after a keyless 429 that named itself as quota, and only
+ *      when FIRECRAWL_API_KEY is set. The keyed pool is shared with
+ *      pi-read-doc's OCR usage, so search touches it as rarely as possible.
  *
  * Domains: includeDomains/excludeDomains are mutually exclusive upstream, but
  * both are natively site: operators — when the caller passes both, allowed
@@ -14,6 +14,7 @@
  */
 
 import { apiKey } from "../../config.js";
+import { limitDetail, readFirecrawlLimit } from "../../firecrawl-429.js";
 import { fetchWithTimeout } from "../../http.js";
 import { createRateLimiter } from "../../rate-limit.js";
 import type { ChannelSearchContext, SearchResultItem, WebSearchParams } from "../../types.js";
@@ -102,6 +103,10 @@ async function searchOnce(
 	);
 
 	if (response.status === 429) {
+		const limit = await readFirecrawlLimit(response);
+		// Busy queue / per-minute cap: the keyed pool would be spent and refused
+		// the same way, so this hop just fails with what the response said.
+		if (!limit.quota) throw new Error(`Firecrawl rate limited (${limitDetail(limit)}).`);
 		throw keyed
 			? new FirecrawlQuotaError(
 					"Firecrawl quota exhausted (keyed).",
