@@ -22,7 +22,10 @@ function withEnv(key: string | undefined, fn: () => Promise<void>): Promise<void
 }
 
 /** Sequential scripted responses — one entry per fetch call. */
-function stubFetch(script: Array<{ status: number; body?: unknown }>, captures: Capture[] = []): void {
+function stubFetch(
+	script: Array<{ status: number; body?: unknown; text?: string; headers?: Record<string, string> }>,
+	captures: Capture[] = [],
+): void {
 	let call = 0;
 	globalThis.fetch = (async (_input: string | URL, init?: RequestInit) => {
 		const step = script[Math.min(call, script.length - 1)] ?? script[0];
@@ -33,7 +36,7 @@ function stubFetch(script: Array<{ status: number; body?: unknown }>, captures: 
 			status: step.status,
 		});
 		call++;
-		return new Response(JSON.stringify(step.body ?? {}), { status: step.status });
+		return new Response(step.text ?? JSON.stringify(step.body ?? {}), { status: step.status, headers: step.headers });
 	}) as typeof fetch;
 }
 
@@ -91,6 +94,7 @@ describe("firecrawl adapter", () => {
 			assert.deepEqual(body.includeDomains, ["github.com"]);
 			assert.equal(body.excludeDomains, undefined);
 			assert.equal(body.query, "rust cli -site:reddit.com -site:pinterest.com");
+			assert.equal(body.highlights, false);
 		});
 	});
 
@@ -102,6 +106,36 @@ describe("firecrawl adapter", () => {
 			assert.deepEqual(captures[0]?.body?.excludeDomains, ["reddit.com"]);
 			assert.equal(captures[0]?.body?.includeDomains, undefined);
 			assert.equal(captures[0]?.body?.query, "q");
+		});
+	});
+
+	it("maps description into snippet (current upstream shape: no highlights array)", async () => {
+		await withEnv(undefined, async () => {
+			const captures: Capture[] = [];
+			stubFetch(
+				[
+					{
+						status: 200,
+						body: {
+							data: {
+								web: [
+									{ title: "T", url: "https://a.dev", description: "serp snippet", position: 1 },
+									{ title: "no desc", url: "https://b.dev" },
+								],
+							},
+						},
+					},
+				],
+				captures,
+			);
+			const results = await searchWithFirecrawl({ query: "q" }, {});
+			assert.deepEqual(
+				results.map((r) => [r.title, r.url, r.snippet]),
+				[
+					["T", "https://a.dev", "serp snippet"],
+					["no desc", "https://b.dev", ""],
+				],
+			);
 		});
 	});
 

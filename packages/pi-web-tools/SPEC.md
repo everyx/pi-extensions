@@ -36,7 +36,7 @@ locale 是唯一的 best-effort 成员——地区码 4/4 原生、语言码 2/4
 **无 engine / 无 count / 无分页**：路由是实现细节，LLM 只表达意图。
 
 - **无 count / 无分页**：结果量由通道自然返回（内部常量）；无 `total`（通道不报告总数，不编造）。
-- **snippet 取通道自带描述**，不 AI 生成。
+- **snippet 取通道自带描述**，不 AI 生成。（firecrawl 必须显式关掉 `highlights`：默认开时它把索引正文的 markdown 当 `description` 发，“8 条结果 10.8 KB / 1.2 KB”的差距就是 snippet 与正文的距离；响应里也没有 `highlights[]` 这个字段，别去读。）
 - **通道回声**：实际通道只进 `details`（UI 卡片可见），LLM 零感知。
 - **locale 双通道，工具不猜测**：结果语言天然跟随 query 语言（LLM 写 query 时已在表达 locale 意图）；`locale` 参数是显式覆盖（要"英文关键词 + 中文结果"这类 query 语言盖不住的需求时用）。工具不做语言推断、不改写请求——LLM 说什么发什么。
 
