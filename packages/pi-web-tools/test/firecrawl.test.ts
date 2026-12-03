@@ -59,16 +59,73 @@ describe("firecrawl adapter", () => {
 	it("keyless 429 escalates to the keyed pool when a key exists", async () => {
 		await withEnv("fc-key", async () => {
 			const captures: Capture[] = [];
-			stubFetch([{ status: 429 }, OK], captures);
+			stubFetch([{ status: 429, body: { success: false, reason: "credits" } }, OK], captures);
 			await searchWithFirecrawl({ query: "q" }, {});
 			assert.equal(captures[0]?.headers?.Authorization, undefined);
 			assert.equal(captures[1]?.headers?.Authorization, "Bearer fc-key");
 		});
 	});
 
+	it("a busy-queue 429 is not quota: no keyed attempt, one request only", async () => {
+		// The regression that matters: escalating here spent the pool shared with
+		// pi-read-doc's OCR credits and then got a second 429 anyway.
+		await withEnv("fc-key", async () => {
+			const captures: Capture[] = [];
+			stubFetch([{ status: 429, body: { success: false, error: "Queue full" } }, OK], captures);
+			const err = await searchWithFirecrawl({ query: "q" }, {}).then(
+				() => null,
+				(e: unknown) => e as Error & { hint?: string },
+			);
+			assert.ok(err, "must reject");
+			assert.equal(captures.length, 1, "the keyed pool is not touched");
+			assert.equal(captures[0]?.headers?.Authorization, undefined);
+			assert.match(err.message, /rate limited/);
+			assert.equal(err.hint, undefined, "no top-up guidance for something that resets in seconds");
+		});
+	});
+
+	it("keyed 429 names what the response says, with Retry-After", async () => {
+		await withEnv("fc-key", async () => {
+			const captures: Capture[] = [];
+			stubFetch(
+				[
+					{ status: 429, body: { success: false, reason: "requests" } },
+					{ status: 429, body: { success: false, error: "rate limit" }, headers: { "Retry-After": "7" } },
+				],
+				captures,
+			);
+			const err = await searchWithFirecrawl({ query: "q" }, {}).then(
+				() => null,
+				(e: unknown) => e as Error & { hint?: string },
+			);
+			assert.ok(err, "must reject");
+			assert.equal(captures[1]?.headers?.Authorization, "Bearer fc-key");
+			assert.match(err.message, /retry after 7s/);
+			assert.doesNotMatch(err.message, /daily|credits exhausted/i);
+			assert.equal(err.hint, undefined, "config guidance is for quota only");
+		});
+	});
+
+	it("a 429 with a non-JSON body is classified, not thrown", async () => {
+		// Queue-full responses are sometimes HTML; a parse error here would hide
+		// the 429 behind a JSON syntax error.
+		await withEnv("fc-key", async () => {
+			const captures: Capture[] = [];
+			stubFetch([{ status: 429, text: "<html><body>queue full</body></html>" }, OK], captures);
+			const err = await searchWithFirecrawl({ query: "q" }, {}).then(
+				() => null,
+				(e: unknown) => e as Error,
+			);
+			assert.ok(err, "must reject");
+			assert.match(err.message, /rate limited/);
+			assert.doesNotMatch(err.message, /Unexpected token|JSON/i);
+			assert.equal(captures.length, 1);
+		});
+	});
+
 	it("keyless 429 without a key: terse LLM message, config hint separate", async () => {
 		await withEnv(undefined, async () => {
-			stubFetch([{ status: 429 }]);
+			stubFetch([{ status: 429, body: { success: false, reason: "requests" } }]);
 			const err = await searchWithFirecrawl({ query: "q" }, {}).then(
 				() => null,
 				(e: unknown) => e as Error & { hint?: string },

@@ -73,6 +73,8 @@ web_fetch(url: string, raw?: boolean) → { title, content }
 
 **免费层优先、key 升级**是全链统一模式：exa 无 key 走 MCP（`exaSupports` 把带过滤器的请求让给后续通道）、firecrawl keyless 429 才动 `FIRECRAWL_API_KEY`（该池与 pi-read-doc 的 OCR 共享，搜索尽量不碰）。
 
+**429 不都是额度**（2026-12 复核）：keyless 的配额 429 body 带 `reason: requests|credits` 或 `signup_url`；并发队列满、已认证时的按分钟限流也回 429，但**不带**这些字段。只有前者升级 key——否则白烧一个与 OCR 共享的池，还把「等几秒」误报成「等重置」。分类单源在 `search/api/firecrawl-429.ts`，搜索与抓取共用（同一份判断抄两遍，就是漂移的开始）。
+
 **fallback 链**：tinyfish → exa → tavily → firecrawl。链上错误静默降级到下一通道；全灭才报错（failures 进 details）。
 
 **无 key 时仍可用**：exa（MCP keyless）+ firecrawl（keyless）。真实浏览器通道曾作为链尾的无 key 保险丝，2026-10-31 整条移除——见「外部依赖」一节。

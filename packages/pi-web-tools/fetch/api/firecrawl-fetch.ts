@@ -9,11 +9,13 @@
  * otherwise have no renderer at all.
  *
  * Keyless per-IP daily caps are unpublished — 1 qps keeps a burst from
- * burning the day's allowance, and a 429 escalates to the keyed pool when a
- * key exists (same policy as the search channel, which shares the vendor).
+ * burning the day's allowance, and a 429 that names itself as quota escalates
+ * to the keyed pool when a key exists (same policy as the search channel,
+ * which shares the vendor). A busy-queue 429 only fails this hop.
  */
 
 import { apiKey } from "../../config.js";
+import { type FirecrawlLimit, limitDetail, readFirecrawlLimit } from "../../firecrawl-429.js";
 import { fetchWithTimeout } from "../../http.js";
 import { createRateLimiter } from "../../rate-limit.js";
 import type { RenderOutcome } from "../../types.js";
@@ -26,6 +28,12 @@ interface ScrapeResponse {
 	success?: boolean;
 	data?: { markdown?: string; metadata?: { title?: string } };
 	error?: string;
+}
+
+/** Why a 429 failed this hop, in the card's vocabulary (the fuse prefixes the
+ *  renderer id already, so the vendor is not named again). */
+function limitReason(limit: FirecrawlLimit): string {
+	return limit.quota ? `quota exhausted (${limitDetail(limit)})` : `rate limited (${limitDetail(limit)})`;
 }
 
 /** Render one URL. A failed attempt carries its reason so the card can show
@@ -67,10 +75,17 @@ export async function fetchWithFirecrawl(
 				// pi-read-doc's OCR credits and is only spent once the free tier says no.
 				let response = await once(null);
 				if (!response) return { content: null, reason: "fuse budget spent" };
-				if (response.status === 429 && key) {
+				if (response.status === 429) {
+					const keyless = await readFirecrawlLimit(response);
+					// Only quota justifies the keyed attempt — a full queue or a hit
+					// per-minute cap refuses a key the same way, at the pool's expense.
+					if (!keyless.quota || !key) return { content: null, reason: limitReason(keyless) };
 					const escalated = await once(key);
 					if (!escalated) return { content: null, reason: "fuse budget spent after 429" };
 					response = escalated;
+					if (response.status === 429) {
+						return { content: null, reason: limitReason(await readFirecrawlLimit(response)) };
+					}
 				}
 				if (!response.ok) return { content: null, reason: `HTTP ${response.status}` };
 
