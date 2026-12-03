@@ -49,6 +49,10 @@ export interface RenderOutcome {
 	content: RenderedContent | null;
 	/** Set when content is null — e.g. "HTTP 401", "empty markdown". */
 	reason?: string;
+	/** Success with a caveat (a format skipped, a capability missing). A card
+	 *  diagnostic only: upstream's warning vocabulary is not a contract we can
+	 *  hand the model, so it never enters the LLM text. */
+	warning?: string;
 }
 
 /** One search channel (fuse member) — composed by search/channels.ts into
@@ -90,6 +94,9 @@ export type FetchToolData = {
 	/** Why the fuse ran, and what the renderers that did not answer said. */
 	renderReason?: string;
 	rendererFailures?: string[];
+	/** What the renderer warned about while still answering — success with a
+	 *  caveat (a format skipped, a capability missing); card diagnostic only. */
+	renderWarning?: string;
 	/** Where the redirect chain ended (equal to the request when it did not move). */
 	finalUrl?: string;
 	/** Every hop, in order — the card shows the chain, the model gets one line. */
@@ -122,6 +129,9 @@ export interface WebFetchResult {
 	/** What each renderer said, in fuse order — diagnostics for the card.
 	 *  A renderer that dies silently is how the last one went unnoticed. */
 	rendererFailures?: string[];
+	/** What the renderer that answered warned about — success with a caveat.
+	 *  UI-only, like rendererFailures: the model gets text, not caveats. */
+	renderWarning?: string;
 	/** Where the redirect chain ended; equal to the request when nothing moved. */
 	finalUrl?: string;
 	/** Every hop, in order. The content states the last one; the card shows all. */

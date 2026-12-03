@@ -26,7 +26,10 @@ const limiter = createRateLimiter(1);
 
 interface ScrapeResponse {
 	success?: boolean;
-	data?: { markdown?: string; metadata?: { title?: string } };
+	/** Success, but the content is not what was asked for (a format skipped, a
+	 *  capability missing) — stated at the top level and/or under `data`. */
+	warning?: string;
+	data?: { markdown?: string; metadata?: { title?: string }; warning?: string };
 	error?: string;
 }
 
@@ -34,6 +37,13 @@ interface ScrapeResponse {
  *  renderer id already, so the vendor is not named again). */
 function limitReason(limit: FirecrawlLimit): string {
 	return limit.quota ? `quota exhausted (${limitDetail(limit)})` : `rate limited (${limitDetail(limit)})`;
+}
+
+/** Upstream states the same warning at the top level or under `data`; take
+ *  whichever is there, once — identical text in both places is one fact. */
+function scrapeWarning(...candidates: (string | undefined)[]): string | undefined {
+	const stated = candidates.map((w) => w?.trim()).filter((w): w is string => !!w);
+	return stated.length ? [...new Set(stated)].join("\n") : undefined;
 }
 
 /** Render one URL. A failed attempt carries its reason so the card can show
@@ -91,7 +101,12 @@ export async function fetchWithFirecrawl(
 
 				const body = (await response.json()) as ScrapeResponse;
 				const text = body.data?.markdown?.trim();
-				return text ? { content: { text, contentType: "text/markdown" } } : { content: null, reason: "empty markdown" };
+				if (!text) return { content: null, reason: "empty markdown" };
+				// A 200 can still carry a warning — the only signal that the text is
+				// not what was asked for. It is a card diagnostic, not model text: the
+				// warning vocabulary upstream is not a contract we can hand the model.
+				const warning = scrapeWarning(body.warning, body.data?.warning);
+				return { content: { text, contentType: "text/markdown" }, ...(warning ? { warning } : {}) };
 			},
 			{ deadline, signal },
 		)
