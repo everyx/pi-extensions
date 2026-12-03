@@ -183,6 +183,9 @@ async function fuseRender(
 				// debugging a slow or partial fetch wants; dropping it on success
 				// would keep the diagnosis for the case nobody investigates.
 				rendererFailures: failures,
+				// A 200 is not a promise that the renderer delivered what was asked
+				// for; the caveat belongs on the card, not in the model's text.
+				renderWarning: outcome.warning,
 			},
 			failures,
 		};

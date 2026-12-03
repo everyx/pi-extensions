@@ -136,6 +136,38 @@ describe("firecrawl fetch adapter", () => {
 			assert.match(rendered.reason ?? "", /rate limited/);
 		}));
 
+	it("keeps a 200's warning as a diagnostic, never as model text", () =>
+		withoutKey(async () => {
+			stubFetch({ success: true, data: { markdown: "# Title\n\nbody", warning: "markdown format skipped" } });
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.equal(rendered.warning, "markdown format skipped");
+			assert.ok(
+				!rendered.content?.text.includes("markdown format skipped"),
+				"a caveat about the content is not content",
+			);
+		}));
+
+	it("states a warning found in both places once", () =>
+		withoutKey(async () => {
+			stubFetch({
+				success: true,
+				warning: "cached copy",
+				data: { markdown: "body", warning: "cached copy" },
+			});
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.equal(rendered.warning, "cached copy");
+		}));
+
+	it("leaves warning absent when the response carries none", () =>
+		withoutKey(async () => {
+			stubFetch({ success: true, data: { markdown: "body" } });
+
+			const rendered = await fetchWithFirecrawl("https://a.dev", Date.now() + 5_000);
+			assert.equal(rendered.warning, undefined);
+		}));
+
 	it("returns null instead of throwing when the renderer cannot deliver", () =>
 		withoutKey(async () => {
 			// 429 with no key to escalate to: a limit is a fuse advance, not an error.

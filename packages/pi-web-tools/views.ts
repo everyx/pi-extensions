@@ -45,6 +45,10 @@ export const fetchView = createToolView<Record<string, unknown>, FetchToolData>(
 		const items: string[] = [];
 		const dur = durationMeta(ctx.status, d.startedAt, d.endedAt);
 		if (dur) items.push(dur);
+		// A renderer that answered with a caveat (a format skipped, a capability
+		// missing) has no other way to reach the user: the expanded body shows the
+		// content, and details.error would flip the card to a failure it is not.
+		if (d.renderWarning) items.push(d.renderWarning);
 		// Expand hint rides in the same meta parentheses as the duration
 		// (one paren group, " · "-split — read keeps its hints out of the
 		// header entirely; ours is a header-only fold, so the affordance

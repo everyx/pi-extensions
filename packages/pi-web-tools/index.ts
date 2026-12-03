@@ -168,6 +168,8 @@ export function fetchToolResult(
 				renderer: result.renderer,
 				renderReason: result.renderReason,
 				rendererFailures: result.rendererFailures,
+				// The renderer's own caveat about the content it did hand back.
+				renderWarning: result.renderWarning,
 				// A redirect the caller did not ask for is worth seeing without
 				// reading the body: the chain lives on the card, the final URL is
 				// also stated in the content.

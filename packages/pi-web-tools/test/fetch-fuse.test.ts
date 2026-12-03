@@ -208,6 +208,21 @@ describe("fetchToolResult — the diagnostics reach the card, not just the calle
 		assert.equal(data.renderer, undefined);
 		assert.equal(data.rendererFailures, undefined);
 	});
+
+	it("carries the renderer's caveat to the card, never to the model", () => {
+		const shaped = fetchToolResult(
+			{ title: "T", content: "body", renderer: "firecrawl", renderWarning: "markdown format skipped" },
+			"https://a.dev",
+			1,
+		);
+
+		const data = (shaped.details as { data?: Record<string, unknown> }).data ?? {};
+		assert.equal(data.renderWarning, "markdown format skipped");
+		assert.ok(
+			!shaped.content.some((c) => c.type === "text" && c.text.includes("markdown format skipped")),
+			"a caveat about the content is not content",
+		);
+	});
 });
 
 describe("web_fetch fuse — a renderer can be walled too", () => {

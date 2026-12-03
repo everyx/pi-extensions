@@ -117,7 +117,7 @@ LLM 对搜索操作符有先验知识（`site:` / `filetype:` / `-` / `OR` / 引
 ### 错误分层
 
 - **LLM**：收到简洁错误（如 "filetype 需要真实浏览器通道"），**不含安装/配置指引**（细节不进 LLM 上下文）。
-- **用户（TUI）**：看到完整诊断（原因 + 建议），展开可见全部细节（对齐统一视觉语法的折叠预览）。配置指引（如 `Set FIRECRAWL_API_KEY…`）经 `summarizeFailures` 拼进 `details.error`——那是卡片唯一渲染的文字通道；失败记录里的 `hint` 字段本身无渲染器读，单独放着等于没写。
+- **用户（TUI）**：看到完整诊断（原因 + 建议），展开可见全部细节（对齐统一视觉语法的折叠预览）。卡片的文字通道只有两个：失败时是 `details.error`（配置指引如 `Set FIRECRAWL_API_KEY…` 经 `summarizeFailures` 拼进这里），成功但有保留时是 meta 里的 `renderWarning`（见渲染链一节）。其余诊断字段（`rendererFailures`、失败记录自己的 `hint`）**没有渲染器读**，单独放着等于没写。
 - **无本机安装步骤**：本扩展只依赖 HTTP API，没有需要用户编译或安装的二进制。
 
 ### 错误计划结构
@@ -263,6 +263,10 @@ Accept-Language: en-US,en;q=0.9
     原因记进 `details.rendererFailures`；万一匿名被关，卡上会写 `firecrawl: HTTP 401`，
     而不是又一次静默变成「没有内容」。附带一条实测：`Authorization: Bearer` 后跟
     空串会被 401 `Token missing` 拒，无 key 时**整个头不设**。
+  - **渲染器的 200 也可能带 `warning`**（2026-12 加入）：`/v2/scrape` 用 200 表达
+    「成功但有保留」——某格式被跳过、某项能力缺失。它进 `details.data.renderWarning`
+    并显示在卡片 meta，**不进 LLM 文本**：云端到底会吐哪些 warning 我们没有验证过，
+    给模型一个未证的契约，比不告诉它更糟。
   - **排队也算预算，而且排队能被取消**：限流器是串行队列，光在「拿到槽位后」看表
     只保证不发过期请求，不保证等待本身有上界。所以 `runBefore(fn, {deadline, signal})`
     让**队列中的**任务在超时或调用取消时立刻以 `null` 退出队列 —— 45s 是整条渲染链的
