@@ -13,6 +13,102 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { formatTps, formatTtft, TtftAvg, TurnMetrics } from "./tps.js";
 
+/**
+ * Marker on the `↑ ↓ R W $` totals when they include spend another session or
+ * extension billed into this one (`type:"usage"` rows) — the plain number is
+ * this conversation alone. Subscript plus, U+208A.
+ *
+ * U+208A is East-Asian-Ambiguous width: a CJK font that resolves it wide takes
+ * two cells and shifts the right-aligned model name. Changing this constant is
+ * the whole fix if that shows up on a real terminal.
+ */
+const AGG_SUFFIX = "\u208A";
+
+/** A usage record as it appears on an entry — every field optional. */
+interface UsageLike {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: { total?: number } | null;
+}
+
+/** Just enough of a session entry to read usage out of it. */
+interface SessionEntryLike {
+	type: string;
+	/** `usage` rows carry a source: a subagent's run, pi's own `cache_warm`, … */
+	kind?: string;
+	message?: { role?: string; usage?: UsageLike | null } | null;
+	usage?: UsageLike | null;
+}
+
+/** The five fields pi's built-in footer sums (`usage-totals.js:createUsageTotals`), plus the two cells it derives. */
+interface SessionTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	/** CH — cache hit rate of the last assistant turn; `undefined` hides the cell. */
+	latestCacheHit: number | undefined;
+	/** A `type:"usage"` row from somewhere else was folded in → totals carry {@link AGG_SUFFIX}. */
+	aggregated: boolean;
+}
+
+/**
+ * Fold the session log into the footer's five totals + CH. Same four entry
+ * classes and the same CH rule as pi's built-in footer, so switching this
+ * package on and off does not change what the numbers mean (pi 1.8.0
+ * `dist/modes/interactive/components/footer.js:getSessionStats`).
+ */
+function sumSessionTotals(entries: readonly SessionEntryLike[]): SessionTotals {
+	const totals: SessionTotals = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		cost: 0,
+		latestCacheHit: undefined,
+		aggregated: false,
+	};
+	const add = (u: UsageLike | null | undefined): void => {
+		if (!u) return;
+		totals.input += u.input ?? 0;
+		totals.output += u.output ?? 0;
+		totals.cacheRead += u.cacheRead ?? 0;
+		totals.cacheWrite += u.cacheWrite ?? 0;
+		totals.cost += u.cost?.total ?? 0;
+	};
+	for (const entry of entries) {
+		if (entry.type === "usage") {
+			// Spend another session billed into this one (pi.appendUsage — a subagent's
+			// own run). It is spend on this session, so it joins the totals. It does not
+			// join CH: that describes THIS conversation's prompt reuse.
+			//
+			// The ₊ marker reports "part of this number was not spent here", so it needs
+			// both halves: a usage object (or the entry added nothing, and the claim is
+			// false) and a kind that is not pi's own cache warming (prompt caching is on
+			// by default, and a marker that is always on reports nothing — pi announces
+			// cache warming in the transcript for the same reason).
+			if (entry.usage && entry.kind !== "cache_warm") totals.aggregated = true;
+			add(entry.usage);
+		} else if (entry.type === "message" && entry.message?.role === "assistant") {
+			add(entry.message.usage);
+			// CH tracks the LAST assistant turn, and pt === 0 clears the cell rather
+			// than keeping the previous ratio — a prompt with no prompt tokens has no
+			// reuse rate. pi does exactly this; keeping the stale value is a lie.
+			const u = entry.message.usage;
+			const promptTokens = (u?.input ?? 0) + (u?.cacheRead ?? 0) + (u?.cacheWrite ?? 0);
+			totals.latestCacheHit = promptTokens > 0 ? ((u?.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+		} else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
+			add(entry.message.usage);
+		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+			add(entry.usage);
+		}
+	}
+	return totals;
+}
+
 export default function (pi: ExtensionAPI) {
 	const metrics = new TurnMetrics();
 	const ttftAvg = new TtftAvg();
@@ -37,16 +133,14 @@ export default function (pi: ExtensionAPI) {
 		} catch {}
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			tuiRef = tui;
-			// Cache for entries-derived totals — granularity = entries source, not per display item
-			let cachedLen = -1;
-			let cached: {
-				input: number;
-				output: number;
-				cacheRead: number;
-				cacheWrite: number;
-				cost: number;
-				latestCacheHit: number | undefined;
-			} = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, latestCacheHit: undefined };
+			// Cache for entries-derived totals — granularity = entries source, not per
+			// display item. Keyed by (session, entry count): the log is append-only and
+			// `getEntries()` returns all of it, so a fixed length means a fixed set —
+			// except across sessions, where a fork can produce the same count with
+			// different entries. pi rebuilds the footer per session, but that is pi's
+			// behaviour; the session id makes it ours.
+			let cachedKey = "";
+			let cached: SessionTotals = sumSessionTotals([]);
 			return {
 				invalidate() {},
 				dispose: footerData.onBranchChange(() => tui.requestRender()),
@@ -72,50 +166,20 @@ export default function (pi: ExtensionAPI) {
 					if (sessionName) pwd = `${pwd} • ${sessionName}`;
 
 					// --- statsLeft: token counts + TPS/TTFT + context ---
-					const entries: Array<{
-						type: string;
-						message?: { role: string; usage?: Record<string, number> };
-						usage?: Record<string, number>;
-					}> = (ctx.sessionManager as unknown as { getEntries(): typeof entries }).getEntries?.() ?? [];
-					// Single cache for the whole entries-derived block — granularity = entries source
-					let input: number, output: number, cacheRead: number, cacheWrite: number, cost: number;
-					let latestCacheHit: number | undefined;
-					if (entries.length === cachedLen) {
-						({ input, output, cacheRead, cacheWrite, cost, latestCacheHit } = cached);
-					} else {
-						input = 0;
-						output = 0;
-						cacheRead = 0;
-						cacheWrite = 0;
-						cost = 0;
-						latestCacheHit = undefined;
-						for (const e of entries) {
-							if (e.type === "message" && e.message?.role === "assistant" && e.message.usage) {
-								const u = e.message.usage as Record<string, number>;
-								input += u.input ?? 0;
-								output += u.output ?? 0;
-								cacheRead += u.cacheRead ?? 0;
-								cacheWrite += u.cacheWrite ?? 0;
-								cost += (u.cost as unknown as { total?: number })?.total ?? 0;
-								const pt = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-								if (pt > 0) latestCacheHit = ((u.cacheRead ?? 0) / pt) * 100;
-							} else if (e.type === "usage" && e.usage) {
-								// Spend another session billed into this one (pi.appendUsage — a
-								// subagent's own run). It belongs in the totals, but not in the
-								// cache-hit ratio: that number describes THIS conversation's prompt
-								// reuse, and folding another session's cache reads into it would make
-								// it describe nothing.
-								const u = e.usage as Record<string, number>;
-								input += u.input ?? 0;
-								output += u.output ?? 0;
-								cacheRead += u.cacheRead ?? 0;
-								cacheWrite += u.cacheWrite ?? 0;
-								cost += (u.cost as unknown as { total?: number })?.total ?? 0;
-							}
-						}
-						cached = { input, output, cacheRead, cacheWrite, cost, latestCacheHit };
-						cachedLen = entries.length;
+					const entries: SessionEntryLike[] =
+						(ctx.sessionManager as unknown as { getEntries(): SessionEntryLike[] }).getEntries?.() ?? [];
+					// Keyed by session + entry count. Within one session the count is enough
+					// (pi 1.8.0 session-manager.ts:1148 — entries are append-only — and
+					// getEntries() returns the whole log, not the leaf path, so switching
+					// branches moves a pointer rather than swapping the set under a fixed
+					// length); across sessions a fork can hand us the same count with
+					// different entries. The ₊ state is a function of the same content.
+					const key = `${(ctx.sessionManager as unknown as { getSessionId?(): string }).getSessionId?.() ?? ""}#${entries.length}`;
+					if (key !== cachedKey) {
+						cached = sumSessionTotals(entries);
+						cachedKey = key;
 					}
+					const { input, output, cacheRead, cacheWrite, cost, latestCacheHit, aggregated } = cached;
 					const ctxUsage = (
 						ctx as unknown as { getContextUsage(): { percent: number | null; contextWindow: number } | null }
 					).getContextUsage?.();
@@ -134,9 +198,14 @@ export default function (pi: ExtensionAPI) {
 						return `${Math.round(n / 1000000)}M`;
 					};
 
+					// Only the aggregated totals carry the marker. TPS / TTFT / CH never do:
+					// they are this conversation's own measurements, not a sum of spend.
+					const suffix = aggregated ? AGG_SUFFIX : "";
+					const agg = (n: number): string => fmt(n) + suffix;
+
 					const parts: string[] = [];
-					if (input) parts.push(`↑${fmt(input)}`);
-					if (output) parts.push(`↓${fmt(output)}`);
+					if (input) parts.push(`↑${agg(input)}`);
+					if (output) parts.push(`↓${agg(output)}`);
 					// TTFT (session avg) then TPS (live) right after output — same line, always visible after first turn
 					if (hasEverStarted) {
 						const avg = ttftAvg.avgMs;
@@ -149,11 +218,11 @@ export default function (pi: ExtensionAPI) {
 						if (!lastTpsText) lastTpsText = "0.0T/s";
 						parts.push(lastTpsText);
 					}
-					if (cacheRead) parts.push(`R${fmt(cacheRead)}`);
-					if (cacheWrite) parts.push(`W${fmt(cacheWrite)}`);
+					if (cacheRead) parts.push(`R${agg(cacheRead)}`);
+					if (cacheWrite) parts.push(`W${agg(cacheWrite)}`);
 					if ((cacheRead > 0 || cacheWrite > 0) && latestCacheHit !== undefined)
 						parts.push(`CH${latestCacheHit.toFixed(1)}%`);
-					if (cost) parts.push(`$${cost.toFixed(3)}`);
+					if (cost) parts.push(`$${cost.toFixed(3)}${suffix}`);
 					const auto = " (auto)";
 					const ctxStr =
 						ctxUsage?.percent !== null && ctxUsage?.percent !== undefined
