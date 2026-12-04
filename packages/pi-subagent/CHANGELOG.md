@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.10.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.9.0...pi-subagent-v1.10.0) (2026-12-04)
+
+
+### Features
+
+* **pi-subagent:** bill a child session's model usage into the parent's totals ([373232a](https://github.com/everyx/pi-extensions/commit/373232af4792357ca3596e04abd8ae078308d6ab))
+* **pi-subagent:** bill a running child's spend every 5s, and let it be turned off ([bfa83d4](https://github.com/everyx/pi-extensions/commit/bfa83d48de8671f76b1c6100961e2a06b6fe9faf))
+
+
+### Bug Fixes
+
+* **pi-subagent:** issue one bill at a time so a raced read cannot re-bill ([31a7736](https://github.com/everyx/pi-extensions/commit/31a7736dcc5a2f83abd0620a63e5a11f3b36719c))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.4.1
+
 ## [1.9.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.8.0...pi-subagent-v1.9.0) (2026-12-02)
 
 

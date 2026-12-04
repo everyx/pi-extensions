@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.4](https://github.com/everyx/pi-extensions/compare/pi-read-doc-v1.1.3...pi-read-doc-v1.1.4) (2026-12-04)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.4.1
+
 ## [1.1.3](https://github.com/everyx/pi-extensions/compare/pi-read-doc-v1.1.2...pi-read-doc-v1.1.3) (2026-12-03)
 
 

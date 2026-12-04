@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.4.0...pi-ui-v1.4.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **pi-ui:** accept the readonly render rows pi 1.8 hands back ([7a28a1b](https://github.com/everyx/pi-extensions/commit/7a28a1bff1e026afa536cbad897dc70085248960))
+
 ## [1.4.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.3.0...pi-ui-v1.4.0) (2026-12-02)
 
 
