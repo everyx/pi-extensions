@@ -86,7 +86,11 @@ export function textLine(text: string): Component {
 	return new Text(text, 0, 0);
 }
 
-export type BodyComponent = Text | Container | { invalidate: () => void; render: (w: number) => string[] };
+/** pi 1.8 types a component's render as `readonly string[]`, so the structural
+ *  arm has to accept that too: we only ever hand these rows to a container
+ *  (never mutate them), and pi 1.6 made in-place edits of a cached render
+ *  output a bug rather than a technique. */
+export type BodyComponent = Text | Container | { invalidate: () => void; render: (w: number) => readonly string[] };
 
 /**
  * One body row: blank line + styled content (`\n` + styled — bash parity:
