@@ -18,6 +18,9 @@ footer:  ↑6.3k ↓119 T1.2s 42.1T/s R113 ... 0.6%/1.0M (model)
                                               ↑ ttft   ↑ tps
 ```
 
+A subscript `₊` after `↑ ↓ R W $` means the number includes spend billed into this session rather than spent in this conversation — a subagent's run, another extension. pi's own cache warming writes a usage row too but does *not* raise the marker: prompt caching is on by default, and a marker that is always on reports nothing.
+TPS / TTFT / CH never carry it — they are this conversation's own measurements.
+
 ## How it works
 
 - `turn_start` records `t0` (TTFT start); displayed values persist until the new turn's first token arrives.
