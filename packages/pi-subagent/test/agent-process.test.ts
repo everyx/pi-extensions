@@ -977,6 +977,26 @@ describe("AgentProcess — usage accounting", () => {
 		assert.equal(records.length, 2);
 		assert.equal((records[1].usage as { input: number }).input, 7);
 	});
+	it("bills once when two terminal paths call it at the same time", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const [a, b] = [spend(10), spend(5)];
+		fake.entries = [a, b];
+
+		const records: Appended[] = [];
+		// A completion is still fetching stats when a stop begins; both end up
+		// here while the cursor is still undefined. Serialized, the second read is
+		// issued after the first bill advanced it, so it asks from `b` and gets a
+		// tail — not the same pair again.
+		await Promise.all([agent.accountUsage(sinkFor(records)), agent.accountUsage(sinkFor(records))]);
+
+		assert.equal(records.length, 1, "one tail, one bill");
+		assert.equal((records[0].usage as { input: number }).input, 15);
+		const reads = fake.commands.filter((c) => c.type === "get_entries") as Array<{ since?: string }>;
+		assert.equal(reads.length, 2);
+		assert.equal(reads[1].since, (b as { id: string }).id, "the second read starts where the first stopped");
+	});
+
 	it("bills nothing and keeps the cursor when an incremental read fails", async () => {
 		const { agent, fake } = makeAgent({ cwd: "/tmp" });
 		await agent.spawnAndSend("do it");
