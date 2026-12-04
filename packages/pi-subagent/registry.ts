@@ -20,6 +20,7 @@
  * complete() unifies both to notify → cleanup — no observable difference.
  */
 
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { WidgetResult } from "@everyx/pi-ui/widget.js";
 import type { AgentCompletion } from "./agent-process.js";
 import { randomAgentName } from "./name-gen.js";
@@ -40,6 +41,10 @@ export interface RegisteredAgent {
 	/** Deliver one in-tree message to this agent (AgentProcess.sendMessage). */
 	sendMessage?: (text: string) => Promise<boolean>;
 	stoppedByControl: boolean;
+	/** Bill this agent's unaccounted spend through a caller-held handle
+	 *  (AgentProcess.accountUsage): session shutdown needs it after the shared
+	 *  handle is gone. Optional only for a stand-in with no session behind it. */
+	accountUsage?: (sink?: ExtensionAPI, timeoutMs?: number) => Promise<void>;
 	stop(): Promise<void>;
 }
 
@@ -213,6 +218,12 @@ export class AgentRegistry {
 	 *  down. Read before shutdown() so the fact can outlive the processes. */
 	survivors(): string[] {
 		return [...this.agents.values()].map((a) => `@${a.agentId} — ${a.label}`);
+	}
+
+	/** Every tracked agent (the same set shutdown() stops). Session shutdown
+	 *  bills each one's last turn before it lets them go. */
+	tracked(): RegisteredAgent[] {
+		return [...this.agents.values()];
 	}
 
 	/** Stop everything (session shutdown). */

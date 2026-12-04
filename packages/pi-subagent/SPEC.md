@@ -244,8 +244,53 @@ queued → running ──→ completed（通知）
 ### Graceful turn limits
 
 - **默认不限**——对齐 Codex/CC 的克制姿态。唯一限制是可选 `timeoutMs`（毫秒），未传 = 无限制
-- token 无任何限制；`get_session_stats` 仅用于通知卡统计
+- token 无任何限制；`get_session_stats` 只用于通知卡统计（记账另走 `get_entries`，见下节）
 - **非自然结束必须说明原因**（issue #51）：`completed` 自带答案，其余结束都是子进程被从外面切断了——它自己什么都没说。所以 `endingNote()` 给 stopped（到点）和 failed（报错/非零退出）追加一段：说清是什么让它结束，并指明 `resume` 可续；`withEnding()` 把它接在子代理已产出的部分后面（只追加，不替换）。没有这句，父代理只能猜（现场原话「被中断了」），然后从头重跑——实测重烧 30 分钟，而能续的 session 就在手边
+
+### 用量记账（2026-12，issue #80：`pi.appendUsage`）
+
+**为什么要记**：子代理跑在自己的 pi 会话里，它烧的 token 从不进入父会话的总计——footer 的 cost、`session stats`、`/session` 的按模型拆分读的都是父会话自己的条目。pi 1.8 的 `pi.appendUsage` 就是为这个开的：往**当前**会话追加一条 `{type:"usage"}`（id/parentId/timestamp 由 pi 补，`usage` 与 `cost` 原样保存、不重算），所有总计读取方都算它，而它不进 LLM 上下文。于是这件事就变成「读子会话的条目 → 聚合 → 按模型写进父会话」。
+
+**记什么**（`usage-accounting.ts`，纯函数可单测）：
+
+- assistant 消息的 `message.usage`，**以及**子会话里 `type:"usage"` 条目的 `usage`。后者是孙代理被中间层记进子会话的记录——只读前者会漏掉整棵孙树；两类都算不会重复，因为每层只上报**直接**子代理。
+- 桶键 = `provider` + (`responseModel ?? model`)，与 pi 自己 `getUsageCostBreakdown` 的键逐字一致。这一条是刻意的：路由型 provider（如 `magpie`）的 `model` 与 `responseModel` 是两个字符串，键不一致会让同一个模型在 `/session` 里裂成两行。
+- 每桶一次 `pi.appendUsage({kind:"subagent", provider, model, usage, note: label})`。
+
+**水位是一条 entry id，不是条数**：`get_entries` 支持 `since: <id>`——按 id 找到后 `slice(idx+1)` 只返回之后的条目，id 找不到时返回 `success:false`（`rpc-mode.js`）。所以每个 `AgentProcess` 的账本记「最后一条已记账条目的 id」：没有 id = 首次读，读整份；之后一律带 `since` 读增量。没有它，持久代理唤醒 N 次就是 N 倍计费。
+
+这条不只是省流量，是必需：pi 的 rpc 响应是**单行 JSON**，而 `get_entries` 的响应大小 ≈ 会话文件大小。实测 1.17 MB 的会话就超过客户端 1 MiB 单行上限、整行被丢弃 → 读超时 → **花得最多的那批永远记不上账**（本机 1769 个会话里 68 个 >1 MiB，最大 14.8 MB）。所以 `AgentProcess` 建 client 时把单行上限抬到 64 MiB——`get_entries` 是本协议里唯一合法的巨行响应，其余命令都很小；客户端默认仍是 1 MiB，不跟着放大。
+
+游标只在**成功读回来的条目**上推进：先推游标再写，写失败或排进 `deferred` 也绝不在下一次重放（宁可丢一笔不可双计）。读失败（超时、子进程已死、id 找不到）什么都不动，下次从同一个 id 重试，既不会重记也不会回退。条目没有 `id` 字段时（异常情况）本轮不记账也不推游标——少记。响应里**出现**游标那条（`findIndex`，不限于开头）说明子进程没认 `since`、给的是整份，只记它之后的部分（真增量永远从 `idx+1` 开始、不含游标那条，所以这个判据不会误伤）。
+
+pi 会话是 append-only（`getEntries` 不删条目，`branch()` 只移 leaf），所以游标只前进，**没有需要重同步的情形**——早先那条「条目数变小就重新同步」既不可达，真发生还会中段双计（实测 5 条 → 短读 2 → 回 5，写出 8）。
+
+**读的超时**：增量读 1500ms（健康的增量答案只有尾巴，几个来回就够）；**首次/基线整份读**不设额外上限，走 RPC 默认 10s——整份的大小由会话文件决定，不由我们的耐心决定。例外是 `agent_stop`/`hardStop`/`session_shutdown` 这三条「子进程可能已经不答」的路径：整份读也压到 1500ms，因为在那里等满 10s 换来的通常还是同一个空答案。超时即放弃本次（少记）。**1500ms 对整份读是偏薄的**：mock 管道实测 4 MiB 约 107ms、20 MiB 约 1.2s、40 MiB 约 3.9s——增量读（尾巴很小）余量充足，整份读只在「游标还没建立就撞上 stop/退出」时才走到，那时会话通常还小；把 1500 用在正常整份读上会开始丢账。
+
+**一个 pi 语义带来的已知偏差**：`fork` 会把 leaf 之前的条目复制进新会话，包括我们写进去的 `type:"usage"` 条目——新会话的 footer 会再显示一次那笔钱。这是 pi 的 fork 语义，不是本包的记账错误（本包的游标按会话文件走，新文件从头读）。
+
+**记账点**（每条终态都要走到，靠幂等的水位重复调用无害）：
+
+| 时机 | 为什么是这里 |
+|---|---|
+| 回合结束（`waitForCompletion`） | 一次性代理的主路径 |
+| 持久代理每次唤醒结束（`notifyWake`） | 唤醒是一轮独立的花费；这次读与 `last_output`/`get_session_stats` 并发发出，不额外加一个串行来回 |
+| `stop()` 的两个分支 / `hardStop()`（超时升级） | `agent_stop` 与超时也要记；读数必须在子进程还能回答的时候 |
+| `session_shutdown`（非 reload） | 退出时仍在跑的代理，那一轮往往最贵 |
+
+**退出路径有个顺序约束**（2026-12 实测补上）：`session_shutdown` 先把 `ended` 置位（压掉通知，`stop()` 的 finish chain 依赖它），再置空 `s.pi` 并推 `convGen`（不让任何旧回调路由到将死的 runner、也不许落进下一会话），三者都在记账之前；**然后**才用调用方抓在手里的 handle 记账——所以 `writeBuckets` 收一个可选的显式 sink，跳过 `ended`/`pi === null` 两道判断（能力检查与逐条 try/catch 保留）。这条路上 pi 的退出被阻塞，所以超时是 1.5s 而不是 RPC 默认的 10s；`Promise.all` 让总上界是 1.5s 而非 1.5s×N。外面再套一个 `Promise.race` 的 2s 硬上限：1.5s 依赖每个实现都遵守传进去的 timeout，race 不依赖实现——「退出最多等约 2s」是结构保证。同一批记账读在 `stop()` 里还会再来一次（`session_shutdown` 之后 `registry.shutdown()` → `stop()` → `hardStop()`），那时已经 `ended` 且没有 sink，写入必被丢弃，所以 `accountUsage` 在「无 sink 且 `ended`」时直接早退、不再发这趟 RPC；无 sink + `pi === null` + 未 `ended` 的 reload 交接窗口必须照旧读（写入排进 `deferred`）。
+
+**刻意不记的**（方向都是少记，不会多计——这是选定的失败方向）：
+
+- `compaction` / `branch_summary` / toolResult 的 `usage`：有价钱但没有 provider/model，pi 自己把它们归到 `Tools/summaries`。我们不编造一个桶去凑——归错模型比少一行更糟。
+- **resume 会话的历史**：在别处已经算过。`spawnAndSend` 发出 prompt 之后立刻读一次条目、把最后一条的 id 记为基线（不记账）；基线读得越晚，被当成历史而漏记的轮次越多。**基线读失败 = 放弃本次 run 的记账**（`UsageLedger.disable()`）：没有基线，第一次记账就会把整段历史当成本轮新增再记一遍（实测：历史 300 input + 本轮 7 → 写出 307），所以宁可一笔不记——与「少记」这个选定的失败方向一致，而不是相反。
+- 退出时 1.5s 内没答上来的；以及会话已结束（`ended` 之后）才到达的——那笔直接丢，因为 `deferred` 属于 reload。**reload 交接窗口里的写入不丢**：它排进既有的 `deferred`，由继任实例重放。
+
+**写错会话比漏记严重**：`session_shutdown` 会置 `ended`，但继任实例收养时把它复位——所以「旧会话发起、跨过切换才落地」的账单不能靠 `ended` 拦。账本所在的 `AgentProcess` 在建进程时记下当时的 `convGen`，`accountUsage` 在**没有显式 sink** 时必须比对当刻的 `convGen`，不一致就整笔放弃（`sink` 是唯一例外：退出路径本来就发生在 `convGen++` 之后，且那笔钱属于正在结束的这个会话）。这条规则不是新发明的，`state.ts` 早就为通知、finish chain、pending 重投写下了同一条。
+
+**失败语义**：写入全程吞异常（stale handle、只读会话、磁盘满）——它跑在回合末尾与 `stop()` 里，抛出去会拒绝 `agent_stop`，或从浮空 promise / 定时器里逃出来带崩宿主。调用点也各自兜住：`account()` 整个函数体在 try 里（`entries` 是 `{}` 这类真值非数组时 `slice`/迭代会抛 TypeError），`notifyWake` 里 `accountUsage().catch(() => {})`——记账抛异常曾让唤醒的报告一条都送不出去（实测 `delivered=0`）。handle 只在写入那一刻现读（`/reload` 后旧 handle 会**抛**而不是 no-op），reload 的交接窗口里写入排进既有的 `deferred`，由继任实例重放。
+
+**真机验证（一次性，不能进 CI——要真模型调用）**：在隔离的 agent dir / session dir 里起一个 `--mode rpc` 的父会话，用一个临时扩展 new 一个 `AgentProcess` 跑 `Reply with exactly: child-ok`，等完成后调 `accountUsage()`。实测：子会话 1 条 assistant，2257 tokens；父会话新增 1 条 `kind:"subagent"`，tokens 2257、model=`group/auto-deepseek-v4-1-flash`、cost 与子会话自己报的**逐位相同**（换一轮子会话成本变了，记下的数也跟着变——说明我们是照抄而不是按价格表重算）；父会话 `get_session_stats` 的 `tokens.total` 从自身 2466 变成 4723（=2466+2257），`totalMessages` 不变。`note` 只存档：pi 只把 `kind === "cache_warm"` 的 usage 渲染成 transcript 提示。
 
 ### 工具白名单（2026-10-31）
 

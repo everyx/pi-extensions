@@ -556,6 +556,7 @@ describe("reload — the agents outlive the extension instance", () => {
 		startedAt: Date.now(),
 		lastOutput,
 		getStats: async () => ({ tokens: 7, toolUses: 2 }),
+		accountUsage: async () => {},
 	});
 
 	const notifications = (sent: unknown[]): number =>
@@ -673,6 +674,71 @@ describe("reload — the agents outlive the extension instance", () => {
 		const guarded = source.match(/new AgentProcess\(\s*ownedByConversation\(/g) ?? [];
 		assert.equal(constructions.length, guarded.length, "every AgentProcess gets a guarded callback object");
 		assert.ok(guarded.length > 0, "no AgentProcess found at all — did the construction move?");
+	});
+
+	// A running agent's turn is only readable from its own process, and shutdown
+	// is the last moment that process is alive for us. It must be billed through
+	// the handle THIS instance still holds: by then `shared().pi` is already null
+	// (billing would be dropped) and the agents are about to be stopped.
+	it("bills a running agent's last turn, through the handle it captures, before stopping it", async () => {
+		const a = host();
+		extension(a.pi);
+		const calls: Array<{ what: string; timeoutMs?: number; hasSink?: boolean; statePi?: string }> = [];
+		const agent: RegisteredAgent = {
+			agentId: "abe",
+			label: "counter",
+			stoppedByControl: false,
+			accountUsage: async (sink, timeoutMs) => {
+				calls.push({
+					what: "account",
+					timeoutMs,
+					hasSink: sink !== undefined,
+					statePi: readState()?.pi ? "live" : "null",
+				});
+			},
+			stop: async () => {
+				calls.push({ what: "stop" });
+			},
+		};
+		shared().registry.register(agent, "running");
+
+		await a.fire("session_shutdown", { reason: "new" });
+
+		assert.deepEqual(
+			calls,
+			[{ what: "account", timeoutMs: 1500, hasSink: true, statePi: "null" }, { what: "stop" }],
+			"billed through the captured handle, bounded, then let go",
+		);
+	});
+
+	// S4 (2026-12): the bills are awaited before the agents are stopped, so an
+	// implementation that never settles would hold the exit forever. Waiting for
+	// them is bounded by structure — a race with a hard ceiling — not by every
+	// caller remembering its own timeout.
+	it("stops the agents anyway when a bill never settles", async () => {
+		const a = host();
+		extension(a.pi);
+		let stopped = 0;
+		shared().registry.register(
+			{
+				agentId: "slow",
+				label: "slow",
+				stoppedByControl: false,
+				accountUsage: () => new Promise<void>(() => {}),
+				stop: async () => {
+					stopped++;
+				},
+			},
+			"running",
+		);
+
+		const started = Date.now();
+		await a.fire("session_shutdown", { reason: "quit" });
+		const elapsed = Date.now() - started;
+
+		assert.equal(stopped, 1, "the exit is not held by a bill that never answers");
+		assert.ok(elapsed < 3000, `shutdown took ${elapsed}ms`);
+		assert.ok(elapsed >= 1800, `the bills were given their window first (${elapsed}ms)`);
 	});
 
 	it("stops everything when the session itself ends", async () => {

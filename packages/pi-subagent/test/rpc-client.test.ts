@@ -76,6 +76,64 @@ describe("RpcClient — UTF-8 framing", () => {
 	});
 });
 
+// ── Large response lines ─────────────────────────────────
+//
+// pi's rpc mode writes ONE line per response, and `get_entries` answers with the
+// whole session — so a healthy, expensive child produces a line as big as its
+// session file. Measured before this cap was configurable: a session of 1.17 MB
+// exceeded the default 1 MiB and the response was dropped, so the read timed out
+// (10s) and the child that spent the most was never billed. 68 of 1769 local
+// sessions were over 1 MiB (largest 14.8 MB).
+
+describe("RpcClient — one huge response line", () => {
+	const TWO_MIB = 2 * 1024 * 1024;
+	const huge = (client: RpcClient, bytes = TWO_MIB, timeoutMs?: number) =>
+		client.sendCommand({ type: "huge", bytes } as never, timeoutMs);
+
+	it("parses a 2 MiB response when the caller raises the cap (get_entries)", async () => {
+		const client = new RpcClient({
+			command: "node",
+			args: [FIXTURE],
+			cwd: path.dirname(FIXTURE),
+			maxLineChars: 64 * 1024 * 1024,
+		});
+		try {
+			const response = await huge(client);
+			assert.equal(response.success, true);
+			assert.equal((response.data as { pad: string }).pad.length, TWO_MIB);
+		} finally {
+			await close(client);
+		}
+	});
+
+	it("drops a line over the configured cap — the command times out instead of parsing", async () => {
+		const client = new RpcClient({
+			command: "node",
+			args: [FIXTURE],
+			cwd: path.dirname(FIXTURE),
+			maxLineChars: 64 * 1024,
+		});
+		try {
+			await assert.rejects(() => huge(client, TWO_MIB, 500), /RPC timeout/);
+			// Framing survives the drop: the next line on stdout still parses.
+			assert.equal((await client.sendCommand({ type: "get_state" })).success, true);
+		} finally {
+			await close(client);
+		}
+	});
+
+	it("keeps the 1 MiB default — a speechless child cannot grow the buffer", async () => {
+		const client = new RpcClient({ command: "node", args: [FIXTURE], cwd: path.dirname(FIXTURE) });
+		try {
+			// Straddle the default: a payload just under 2 MiB only proves the cap
+			// is smaller than that, which was already true at 8 KiB.
+			await assert.rejects(() => huge(client, 1024 * 1024 + 1024, 500), /RPC timeout/);
+		} finally {
+			await close(client);
+		}
+	});
+});
+
 // ── Which executable to spawn ────────────────────────────
 //
 // `pi` is an npm bin shim. On Windows the bare name resolves through PATH to

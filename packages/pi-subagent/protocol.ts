@@ -5,7 +5,8 @@
  * object per line, split on `\n` only — never on U+2028/U+2029.
  *
  * We speak only the subset of the pi rpc protocol this extension needs:
- *   prompt / abort / get_last_assistant_text / get_state / get_session_stats
+ *   prompt / abort / get_last_assistant_text / get_state / get_session_stats /
+ *   get_entries
  *
  * This module is deliberately free of process/stream I/O so it can be unit
  * tested standalone. All stateful wiring lives in rpc-client.ts.
@@ -42,12 +43,23 @@ interface RpcCommandGetSessionStats {
 	type: "get_session_stats";
 }
 
+/** Response is `{ entries: SessionEntry[], leafId }` — untyped here because we
+ *  only inspect the two entry shapes we bill (usage-accounting.ts). */
+interface RpcCommandGetEntries {
+	type: "get_entries";
+	/** Answer with the entries AFTER this entry id (pi: `slice(idx + 1)`). An id
+	 *  the child does not know is an error, not an empty tail — the caller must
+	 *  not move its cursor on it. Omitted = the whole session. */
+	since?: string;
+}
+
 export type RpcCommand =
 	| RpcCommandPrompt
 	| RpcCommandAbort
 	| RpcCommandGetLastAssistantText
 	| RpcCommandGetState
-	| RpcCommandGetSessionStats;
+	| RpcCommandGetSessionStats
+	| RpcCommandGetEntries;
 
 // ─── Responses and events we read from stdout ──────────────
 
