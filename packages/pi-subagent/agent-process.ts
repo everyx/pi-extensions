@@ -350,6 +350,8 @@ export class AgentProcess {
 	private latestActivity: AgentActivity | null = null;
 	/** Ordered activity stream — accumulated from RPC events at the source. */
 	private events: RenderEvent[] = [];
+	/** Tail of the one-at-a-time bill queue (accountUsage). */
+	private usageChain: Promise<void> = Promise.resolve();
 	/** The conversation this process was spawned in. A bill that comes back under
 	 *  a different generation belongs to a session file that is no longer ours. */
 	private readonly convGen: number | undefined;
@@ -499,8 +501,26 @@ export class AgentProcess {
 	 * shutdown writes through the handle it captured, because the shared state
 	 * has none by then (usage-accounting.ts says why that write is legal).
 	 * `timeoutMs` bounds the read, so a wedged child cannot hold the exit.
+	 *
+	 * One bill at a time, and that is what keeps "never billed twice" a property
+	 * of the code rather than of the transport. Two terminal paths really do meet
+	 * here — a completion is still fetching `get_stats` when a stop starts, and
+	 * shutdown runs alongside both — so two reads can be in flight against the
+	 * same cursor. Sequential answers happen to make the second one a no-op, but
+	 * that is an ordering guarantee of the child's stdout, not of this ledger;
+	 * queueing instead means every read is issued against the cursor the previous
+	 * bill left behind.
 	 */
-	async accountUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
+	accountUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
+		const next = this.usageChain.then(() => this.billUsage(sink, timeoutMs));
+		// Keep the chain alive after a rejection: this method is called from
+		// floating promises, and a poisoned chain would silently stop billing.
+		this.usageChain = next.catch(() => {});
+		return next;
+	}
+
+	/** The serialized body of a bill (see accountUsage). */
+	private async billUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
 		// `sink` means the caller holds a handle valid for THIS session and is
 		// already inside a path that knows the conversation is ending (shutdown);
 		// every other caller has to prove it still belongs to the conversation the
