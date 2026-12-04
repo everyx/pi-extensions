@@ -22,7 +22,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { WidgetResult } from "@everyx/pi-ui/widget.js";
-import type { AgentCompletion } from "./agent-process.js";
+import type { AgentCompletion, AgentStatus } from "./agent-process.js";
 import { randomAgentName } from "./name-gen.js";
 import { type AgentMessage, type RouteDecision, routeMessage } from "./protocol.js";
 
@@ -38,6 +38,11 @@ export interface RegisteredAgent {
 	 *  above shows a real elapsed time even if it has to build the row from that
 	 *  report. Optional: a fake in a test does not have to carry one. */
 	readonly startedAt?: number;
+	/** Lifecycle state (AgentProcess.status). The periodic usage sweep bills only
+	 *  `running` agents: an idle resident has spent nothing since its wake was
+	 *  billed, and a terminal one was billed on the way out. Optional for a
+	 *  stand-in that has no lifecycle of its own. */
+	readonly status?: AgentStatus;
 	/** Deliver one in-tree message to this agent (AgentProcess.sendMessage). */
 	sendMessage?: (text: string) => Promise<boolean>;
 	stoppedByControl: boolean;

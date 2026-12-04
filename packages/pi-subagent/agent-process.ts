@@ -24,7 +24,7 @@ import type { AgentMessage, RpcCommand, RpcEvent } from "./protocol.js";
 import { RpcClient, type RpcClientOptions } from "./rpc-client.js";
 import { readState } from "./state.js";
 import type { RenderEvent } from "./types.js";
-import { UsageLedger } from "./usage-accounting.js";
+import { UsageLedger, usageEnabled } from "./usage-accounting.js";
 
 /**
  * What ended the run, for the endings that cannot say so themselves.
@@ -104,7 +104,10 @@ function cap(line: string): string {
 	return line.length > 200 ? `${line.slice(0, 200)}\u2026` : line;
 }
 
-type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopped";
+/** Lifecycle state of one child. Exported because the narrow `RegisteredAgent`
+ *  seam names it: the periodic usage sweep bills only `running` agents and has
+ *  to say so in a type the registry can express. */
+export type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 
 /** A depth from the environment: the fallback when unset, blank, or
  *  malformed — never NaN (a NaN cap would silently grant or deny delegation
@@ -427,7 +430,12 @@ export class AgentProcess {
 		// message lands — the prompt is already out, so this is the earliest
 		// moment the session exists, and a fast child could still beat us (an
 		// under-count of one turn, the harmless direction).
-		if (this.resumed) {
+		// Nothing to baseline while the chain is off — the read is the whole
+		// session, and its only purpose is to place a cursor that will never be
+		// used. `PI_SUBAGENT_USAGE` is fixed for the life of the process (it is an
+		// environment variable; nothing at runtime can change it), so "off at spawn"
+		// means "off for this run": there is no later moment that would need it.
+		if (this.resumed && usageEnabled()) {
 			const entries = await this.sendData<{ entries?: unknown[] }>({ type: "get_entries" });
 			if (entries && Array.isArray(entries.entries)) {
 				this.usage.baseline(entries.entries);
@@ -512,6 +520,12 @@ export class AgentProcess {
 	 * bill left behind.
 	 */
 	accountUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
+		// One gate at the single entry every billing path shares (both terminal
+		// paths, the wake, shutdown, the periodic sweep), so `off` cannot mean
+		// "some paths still write": nothing is read from the child, nothing is
+		// appended to the parent. Checked here rather than in the callers because
+		// a caller added later must not have to know the switch exists.
+		if (!usageEnabled()) return Promise.resolve();
 		const next = this.usageChain.then(() => this.billUsage(sink, timeoutMs));
 		// Keep the chain alive after a rejection: this method is called from
 		// floating promises, and a poisoned chain would silently stop billing.
@@ -521,29 +535,7 @@ export class AgentProcess {
 
 	/** The serialized body of a bill (see accountUsage). */
 	private async billUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
-		// `sink` means the caller holds a handle valid for THIS session and is
-		// already inside a path that knows the conversation is ending (shutdown);
-		// every other caller has to prove it still belongs to the conversation the
-		// read started in.
-		if (!sink) {
-			const state = readState();
-			if (state) {
-				// A conversation that is over has no handle, and the exit path has
-				// already billed this agent through the handle it captured — the
-				// answer here would be read and thrown away. Measured: every tracked
-				// agent was read twice at quit.
-				if (state.ended) return;
-				// `ended` alone is not enough: the successor RESETS it while
-				// adopting, so a read that outlives a session switch would come back
-				// to a live state and bill one conversation's spend into the next
-				// one's file. The generation is the thing that never goes back.
-				if (state.convGen !== this.convGen) return;
-			}
-		}
-		// A run whose baseline could not be read has given billing up; reading the
-		// whole session again only to throw it away costs a timeout per terminal
-		// path on exactly the sessions that are large enough to fail.
-		if (this.usage.disabled) return;
+		if (!this.mayBill(sink)) return;
 		try {
 			const since = this.usage.since;
 			const command: RpcCommand = since === undefined ? { type: "get_entries" } : { type: "get_entries", since };
@@ -556,12 +548,43 @@ export class AgentProcess {
 			// the same id, so nothing is billed twice and nothing is dropped
 			// silently.
 			if (!data || !Array.isArray(data.entries)) return;
+			// Asked again AFTER the round trip, not just before it: the read is the
+			// window in which a session switch happens (5s for a sweep), and the
+			// write below goes through whatever handle is live at that moment.
+			// Checking once, on the way in, is what let a swept read bill the old
+			// conversation's spend into the new conversation's file.
+			if (!this.mayBill(sink)) return;
 			this.usage.account(data.entries, sink);
 		} catch {
 			// Callers await this in front of work that matters more than the
 			// record (a report, a stop, pi's exit); the ledger already swallows
 			// its own failures, so only a surprise lands here.
 		}
+	}
+
+	/**
+	 * Whether this bill may still reach the session it was started for.
+	 *
+	 * `sink` means the caller holds a handle valid for THIS session and is already
+	 * inside a path that knows the conversation is ending (shutdown) — the one
+	 * caller that outlives the shared state on purpose. Every other caller has to
+	 * prove the conversation is still the same one: no `ended` (the exit path has
+	 * already billed this agent through the handle it captured, so the answer
+	 * would be thrown away; measured, every tracked agent was read twice at quit),
+	 * and no generation change (`ended` alone is not enough — the successor RESETS
+	 * it while adopting, so a read that outlives a session switch would come back
+	 * to a live state and bill one conversation's spend into the next one's file).
+	 *
+	 * Also false once this run has given billing up: reading a whole session only
+	 * to throw it away costs a timeout per terminal path on exactly the sessions
+	 * large enough to fail.
+	 */
+	private mayBill(sink?: ExtensionAPI): boolean {
+		if (this.usage.disabled) return false;
+		if (sink) return true;
+		const state = readState();
+		if (!state) return true;
+		return !state.ended && state.convGen === this.convGen;
 	}
 
 	/** sendCommand → typed response payload (null on failure/timeout/empty). */

@@ -47,13 +47,14 @@ import { resolveModel } from "./model.js";
 import { NOTIFICATION_CUSTOM_TYPE } from "./notification.js";
 import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
-import { AgentRegistry, type WidgetSurface } from "./registry.js";
+import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { resolveSpawnId, writeIdentity } from "./session-identity.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
 import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
 import { completionReport, createSubtreeDisplay, createTreeTelemetry } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
+import { usageEnabled } from "./usage-accounting.js";
 import { atId, sendView, spawnVerb, spawnView, stopView } from "./views.js";
 import { AgentWidget } from "./widget.js";
 
@@ -98,6 +99,29 @@ const MAX_DEPTH = readDepth(process.env.PI_SUBAGENT_MAX_DEPTH, 1);
  *  report was lost — long enough for a queued delivery to land and settle its
  *  line, short enough that a lost report arrives in the same breath. */
 const REDELIVERY_DELAY_MS = 500;
+
+/** How often a running agent's spend is swept into the parent's totals.
+ *
+ *  The reader is a footer a human looks at, so the period is set by human
+ *  patience, not by the write: 5s is fast enough that a long child never looks
+ *  like it is spending nothing, and slow enough that a 20-minute child costs 240
+ *  cheap reads instead of thousands. Cheap is literal — every read carries the
+ *  ledger's cursor (`since`), so the child answers with the turn's tail rather
+ *  than the whole session, and a sweep of an agent that spent nothing since the
+ *  last one writes no record at all. */
+const USAGE_SCAN_INTERVAL_MS = 5000;
+
+/** How long one sweep may spend reading a single child.
+ *
+ *  A missed cycle costs one period, not a record (the cursor does not move on a
+ *  failed read, so the next sweep asks again) — which makes the sweep the most
+ *  impatient caller there can be. It is not as short as the terminal paths'
+ *  1500ms because a child's first sweep is still a whole-session read; it is not
+ *  as long as the RPC's 10s default because sweeps queue in front of a
+ *  completion (one bill at a time per agent) and `setInterval` enqueues whether
+ *  or not the previous read came back — so the bound that matters is "a couple
+ *  of sweeps plus the terminal bill's own 1500ms", not the 5s period. */
+const USAGE_SCAN_TIMEOUT_MS = 2000;
 
 /** How long a detached state waits for its successor before giving up on it.
  *  A reload normally adopts within milliseconds, but a reload can also install
@@ -452,6 +476,85 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 	};
 	writeState(s);
 	return s;
+}
+
+// ─── Live usage accounting ─────────────────────────────────
+//
+// Billing used to happen only at the end of a turn, so a child that runs for
+// half an hour showed up in the parent's footer for the first time when it was
+// already finished. What makes it live is not a new channel: the records land
+// in the parent's own session, and the footer sums that session — so sweeping
+// the child periodically is the whole feature.
+//
+// Overlap with the terminal bills is free: `accountUsage` is serialized per
+// agent and idempotent by cursor, so a sweep that meets a completion bills each
+// entry once and the second caller finds nothing new. Failures stay swallowed
+// for the same reason they always were (a timer has no catcher).
+
+/**
+ * One sweep: ask every running agent to bill what it has spent since its last
+ * bill. Never awaited and never throwing — it runs off a timer.
+ *
+ * Only `running`: an idle resident spent nothing since its wake was billed (that
+ * path bills on its own) and a terminal agent was billed on the way out, so
+ * sweeping either is a round-trip that cannot find anything.
+ */
+export function scanRunningUsage(agents: readonly RegisteredAgent[]): void {
+	for (const agent of agents) {
+		if (agent.status !== "running") continue;
+		const bill = agent.accountUsage;
+		if (!bill) continue;
+		// Isolated per agent, twice over: `then` turns a synchronous throw from a
+		// non-async implementation into a rejection, and `catch` keeps the
+		// rejection out of the timer (the promise the call returns is returned
+		// from `then` for exactly that reason — a bare `void` would leave it
+		// floating, and a floating rejection ends the process).
+		void Promise.resolve()
+			.then(() => bill.call(agent, undefined, USAGE_SCAN_TIMEOUT_MS))
+			.catch(() => {});
+	}
+}
+
+/**
+ * One guarded sweep — the timer's body, separated so the guards are testable
+ * without waiting out a period.
+ *
+ * Nothing to bill into means nothing to ask: `ended` is a conversation that is
+ * over (its agents are being torn down with it), and a missing handle is the
+ * reload gap, where a sweep would only cost a round-trip — the successor sweeps
+ * again in one period anyway.
+ */
+export function sweepUsage(): void {
+	const s = readState();
+	if (!s || s.ended || !s.pi) return;
+	scanRunningUsage(s.registry.tracked());
+}
+
+/**
+ * Arm the periodic sweep. Idempotent, and deliberately so across instances: the
+ * handle lives on the shared state, so a successor that finds a sweep already
+ * running leaves it alone. Two timers would mean two `since` reads per agent per
+ * period to produce the same one write.
+ *
+ * `off` means off from the start: no timer, so no read and no record.
+ */
+export function startUsageScan(): void {
+	if (!usageEnabled()) return;
+	const s = readState();
+	if (!s || s.usageScan) return;
+	const timer = setInterval(sweepUsage, USAGE_SCAN_INTERVAL_MS);
+	// Bookkeeping must never be the reason this process cannot exit — the same
+	// rule the orphan fallback timer follows.
+	timer.unref();
+	s.usageScan = timer;
+}
+
+/** Disarm the sweep (session shutdown, and before a successor arms its own). */
+export function stopUsageScan(): void {
+	const s = readState();
+	if (!s?.usageScan) return;
+	clearInterval(s.usageScan);
+	s.usageScan = undefined;
 }
 
 // ─── Default export (pi extension entry) ───────────────────────
@@ -927,6 +1030,11 @@ export default function (pi: ExtensionAPI) {
 	// why state.ts parks them on globalThis. Here we detach; the successor
 	// adopts on session_start(reason "reload").
 	pi.on("session_start", async (event, ctx) => {
+		// Every session start arms exactly one sweep: the first one of a process,
+		// the one of a session switch (new/resume/fork), and the reload's
+		// successor (whose departing instance cleared the handle). The guard inside
+		// is what makes a second call — not a second sweep.
+		startUsageScan();
 		if (event.reason !== "reload") return;
 		const s = shared();
 		s.adopted = true;
@@ -952,6 +1060,10 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Cleanup on exit ─────────────────────────────────
 	pi.on("session_shutdown", async (event) => {
+		// Both branches end this conversation's sweep: a reload hands the state to
+		// a successor that arms its own (or none, when accounting is off), and any
+		// other reason ends the agents the sweep was billing.
+		stopUsageScan();
 		// Reload is the one case where the agents outlive this instance: detach
 		// and let the successor adopt (see state.ts). Everything else — quit,
 		// and the session switches new/resume/fork — ends the conversation these
