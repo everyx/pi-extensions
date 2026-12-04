@@ -40,8 +40,8 @@ function ctx(over: Partial<Record<string, unknown>> = {}) {
 	} as never;
 }
 
-function lines(c: { render(w: number): string[] }, w = 100): string[] {
-	return c.render(w);
+function lines(c: { render(w: number): readonly string[] }, w = 100): string[] {
+	return [...c.render(w)];
 }
 
 describe("createToolView — header ownership while running", () => {
