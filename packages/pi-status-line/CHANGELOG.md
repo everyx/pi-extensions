@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0](https://github.com/everyx/pi-extensions/compare/pi-status-line-v1.0.6...pi-status-line-v1.1.0) (2026-12-04)
+
+
+### Features
+
+* **pi-status-line:** count usage another session billed into the footer totals ([eeb8bdd](https://github.com/everyx/pi-extensions/commit/eeb8bdd809dc533eafda513204b88db517d80652))
+* **pi-status-line:** match pi's footer totals, and mark the aggregated ones ([c7eaa9a](https://github.com/everyx/pi-extensions/commit/c7eaa9a13a2174315505c6063583d0dbc867a55e))
+
 ## [1.0.6](https://github.com/everyx/pi-extensions/compare/pi-status-line-v1.0.5...pi-status-line-v1.0.6) (2026-11-08)
 
 

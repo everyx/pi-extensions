@@ -1,6 +1,6 @@
 {
 	"name": "@everyx/pi-status-line",
-	"version": "1.0.6",
+	"version": "1.1.0",
 	"description": "Pi-native status line — TPS and TTFT integrated into footer via ctx.ui.setFooter",
 	"keywords": [
 		"pi-package"
