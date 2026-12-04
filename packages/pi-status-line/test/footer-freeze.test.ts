@@ -4,11 +4,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension from "../index.js";
 
 /**
- * Wall-clock-free regression test: footer renders (keystrokes, ticks, …)
- * must never recompute TPS. The text freezes when data arrives —
- * message_update freezes the running average, message_end the turn's final
- * (preferring the provider's exact usage.output when present) — and render
- * only displays the cache.
+ * Two footer contracts, one render path:
+ *
+ *   1. Wall-clock-free: a render (keystroke, tick) must never recompute TPS.
+ *      The text freezes when data arrives — message_update freezes the running
+ *      average, message_end the turn's final (preferring the provider's exact
+ *      usage.output when present) — and render only displays the cache.
+ *   2. Totals are the sum of the session's entries, including `type:"usage"`
+ *      rows that another session billed into this one (pi.appendUsage).
  */
 
 interface FakeTui {
@@ -31,7 +34,7 @@ type Handler = (event?: unknown, ctx?: unknown) => Promise<void> | void;
 let fakeNow = 10_000;
 const realNow = Date.now;
 
-function setup() {
+function setup(entries?: unknown[]) {
 	const handlers = new Map<string, Handler>();
 	let factory: FooterFactory | null = null;
 	const pi = {
@@ -41,7 +44,8 @@ function setup() {
 	} as unknown as ExtensionAPI;
 	const ctx = {
 		sessionManager: {
-			getEntries: () => [{ type: "message", message: { role: "assistant", usage: { input: 10, output: 100 } } }],
+			getEntries: () =>
+				entries ?? [{ type: "message", message: { role: "assistant", usage: { input: 10, output: 100 } } }],
 			getCwd: () => "/tmp",
 			getSessionName: () => null,
 		},
@@ -55,19 +59,20 @@ function setup() {
 		model: { id: "m", provider: "p" },
 	};
 	extension(pi);
-	const renderTps = (): string | undefined => {
+	const renderStats = (): string => {
 		assert.ok(factory, "setFooter called on session_start");
-		const lines = factory(
+		return factory(
 			{ requestRender: () => {} },
 			{ fg: (_c, s) => s },
 			{ onBranchChange: () => () => {}, getGitBranch: () => null, getAvailableProviderCount: () => 1 },
-		).render(120);
-		return lines[1].match(/\d+(?:\.\d+)?T\/s/)?.[0];
+		).render(120)[1];
 	};
+	const renderTps = (): string | undefined => renderStats().match(/\d+(?:\.\d+)?T\/s/)?.[0];
+	const renderLine = renderStats;
 	const fire = async (event: string, payload: unknown = {}): Promise<void> => {
 		await handlers.get(event)?.(payload, ctx);
 	};
-	return { renderTps, fire };
+	return { renderTps, renderLine, fire };
 }
 
 const delta = (text: string): unknown => ({ assistantMessageEvent: { type: "x", delta: text } });
@@ -164,5 +169,62 @@ describe("footer TPS freeze", () => {
 
 		await fire("message_end", { message: { role: "assistant" } });
 		assert.equal(renderTps(), "1.7T/s", "the assistant still settles it: 100 tokens over 60s");
+	});
+});
+
+describe("footer totals — usage another session billed into this one", () => {
+	const assistant = {
+		type: "message",
+		message: {
+			role: "assistant",
+			usage: { input: 10, output: 100, cacheRead: 50, cacheWrite: 0, cost: { total: 0.001 } },
+		},
+	};
+	const billed = {
+		type: "usage",
+		kind: "subagent",
+		provider: "p",
+		model: "m",
+		usage: { input: 1000, output: 500, cacheRead: 1950, cacheWrite: 0, cost: { total: 0.0123 } },
+	};
+
+	it("adds its tokens and cost to the totals", async () => {
+		const { renderLine, fire } = setup([assistant, billed]);
+		await fire("session_start");
+		const line = renderLine();
+		assert.match(line, /\$0\.013/, "0.001 + 0.0123");
+		assert.match(line, /↑1\.0k/, "10 + 1000 input tokens");
+		assert.match(line, /↓600/, "100 + 500 output tokens");
+		assert.match(line, /R2\.0k/, "50 + 1950 cache-read tokens");
+	});
+
+	it("keeps the cache-hit ratio about this conversation, not the billed one", async () => {
+		const { renderLine, fire } = setup([assistant, billed]);
+		await fire("session_start");
+		const line = renderLine();
+		// This conversation: 50 read of 60 prompt tokens. Folding the billed
+		// entry in would report 2000/2960 = 67.6%, which describes neither.
+		assert.match(line, /CH83\.3%/);
+		assert.doesNotMatch(line, /CH67\.6%/);
+	});
+
+	it("counts a billed entry that has no assistant turn beside it", async () => {
+		const { renderLine, fire } = setup([billed]);
+		await fire("session_start");
+		const line = renderLine();
+		assert.match(line, /\$0\.012/);
+		assert.match(line, /↑1\.0k/);
+	});
+
+	it("picks up an entry appended after session_start", async () => {
+		const live: unknown[] = [assistant];
+		const { renderLine, fire } = setup(live);
+		await fire("session_start");
+		assert.doesNotMatch(renderLine(), /\$0\.013/);
+
+		// pi requestRender()s the moment an extension appends a usage entry, so
+		// the only thing this package owes is a cache that notices the growth.
+		live.push(billed);
+		assert.match(renderLine(), /\$0\.013/);
 	});
 });

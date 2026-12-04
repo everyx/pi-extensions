@@ -99,6 +99,18 @@ export default function (pi: ExtensionAPI) {
 								cost += (u.cost as unknown as { total?: number })?.total ?? 0;
 								const pt = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
 								if (pt > 0) latestCacheHit = ((u.cacheRead ?? 0) / pt) * 100;
+							} else if (e.type === "usage" && e.usage) {
+								// Spend another session billed into this one (pi.appendUsage — a
+								// subagent's own run). It belongs in the totals, but not in the
+								// cache-hit ratio: that number describes THIS conversation's prompt
+								// reuse, and folding another session's cache reads into it would make
+								// it describe nothing.
+								const u = e.usage as Record<string, number>;
+								input += u.input ?? 0;
+								output += u.output ?? 0;
+								cacheRead += u.cacheRead ?? 0;
+								cacheWrite += u.cacheWrite ?? 0;
+								cost += (u.cost as unknown as { total?: number })?.total ?? 0;
 							}
 						}
 						cached = { input, output, cacheRead, cacheWrite, cost, latestCacheHit };

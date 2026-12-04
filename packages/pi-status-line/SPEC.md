@@ -53,6 +53,20 @@ turn_end 之后持久化保留（等下一轮第一个 token 再覆盖），仅 
 
 `extractDelta` 取 `assistantMessageEvent.delta`（`text_delta` / `thinking_delta` 均计入分子，对齐业界 output+reasoning）。
 
+## footer 汇总口径
+
+`↑↓R W $` 是**本会话全量条目**的加总，与 pi 内置 footer 同源（`footer.js` 的 `usageTotals`）：
+
+| 条目 | 计入 | 说明 |
+|---|---|---|
+| `type:"message"` 且 `role==="assistant"` 的 `usage` | 计入全员（input/output/cacheRead/cacheWrite/cost.total） | 本会话自己的调用 |
+| `type:"usage"` 且带 `usage`（`pi.appendUsage` 写进来的，例如子代理的花费） | 计入同样五个字段 | 别的会话记进本会话的钱；**CLI/其他扩展**写进来的一律按同口径处理 |
+| `CH` 缓存命中率 | 只从 assistant 消息取，取**最后一条 prompt tokens > 0** 的那条 | 它描述本会话的 prompt 复用；另一个会话的 cacheRead 混进来会让这个数描述不了任何东西。pi 内核对 pt=0 会清空这一格，我们保留上一个值——同样只影响这一格 |
+
+**已知偏差（未修，非本次引入）**：内置 footer 还把 toolResult / `compaction` / `branch_summary` 的 `usage` 计入总计（归到 `Tools/summaries`），本包不算——压缩过的会话在这里会少显示摘要那一笔钱。
+
+不自己触发重渲染：pi 在 `entry_appended` 收到 `type:"usage"`（以及别处写进来的 `type:"usage"`）时会 `requestRender()`。条目汇总有缓存，缓存键是**条目数**——`entries.length === cachedLen` 命中就复用，不等则整份重算。这个键够用：pi 只在 `message_end`（assistant 消息连同 usage 一起落盘）和 `appendUsage` 这类时刻追加条目，不会原地改一条已有条目的 `usage`，所以「总数会变」等价于「条目数会变」。
+
 ## 测试
 
 `estimateTokens` 边界（含 CJK 权重）/ `TurnMetrics` 的 TTFT、防抖、
