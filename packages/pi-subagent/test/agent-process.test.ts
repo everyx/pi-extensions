@@ -12,6 +12,7 @@ import { describe, it } from "node:test";
 import { AgentProcess, type AgentProcessOptions } from "../agent-process.js";
 import type { AgentActivity } from "../event-interpret.js";
 import type { RpcClientOptions } from "../rpc-client.js";
+import { clearState, readState, writeState } from "../state.js";
 
 /** Programmable fake standing in for RpcClient. */
 class FakeClient {
@@ -34,6 +35,16 @@ class FakeClient {
 
 	/** Simulated session stats returned by get_session_stats. */
 	stats: { tokens: number; toolCalls: number } = { tokens: 100, toolCalls: 2 };
+	/** Simulated session entries returned by get_entries. */
+	entries: unknown[] = [];
+	/** When true, get_entries fails (a timeout, a dead child, or an id the child
+	 *  does not know — the three failures a billing read has to survive). */
+	entriesFail = false;
+	/** Per command, the timeout the caller asked for (undefined = client default). */
+	timeouts: Array<{ type: string; timeoutMs: number | undefined }> = [];
+	/** Everything the agent did to the child, in order — commands and the
+	 *  stdin EOF alike, so a "before the child dies" rule is observable. */
+	log: string[] = [];
 	/** Simulated preflight result. */
 	promptOk = true;
 	/** Simulated last assistant text. */
@@ -44,15 +55,21 @@ class FakeClient {
 	sessionFile = "/tmp/fake.jsonl";
 	sessionId = "sess-1";
 
+	/** The options the AgentProcess built this client with — the wiring itself. */
+	options: RpcClientOptions | undefined;
+
 	constructor(options: RpcClientOptions) {
+		this.options = options;
 		this.onEvent = options.onEvent;
 		this.onExit = options.onExit;
 		this.args = options.args;
 		this.env = options.env;
 	}
 
-	async sendCommand(command: { type: string; message?: string }) {
+	async sendCommand(command: { type: string; message?: string; since?: string }, timeoutMs?: number) {
 		this.commands.push(command);
+		this.timeouts.push({ type: command.type, timeoutMs });
+		this.log.push(command.type);
 		switch (command.type) {
 			case "prompt":
 				return this.promptOk
@@ -79,6 +96,33 @@ class FakeClient {
 					success: true,
 					data: { text: this.lastText },
 				};
+			case "get_entries": {
+				if (this.entriesFail) {
+					return { type: "response", command: "get_entries", success: false, error: "Entry not found: gone" };
+				}
+				// `since` as pi implements it (rpc-mode.js): the entries AFTER that
+				// id, and an error when the id is unknown. Omitted = the whole
+				// session.
+				const since = (command as { since?: string }).since;
+				if (since === undefined) {
+					return {
+						type: "response",
+						command: "get_entries",
+						success: true,
+						data: { entries: this.entries, leafId: null },
+					};
+				}
+				const at = this.entries.findIndex((e) => (e as { id?: string }).id === since);
+				if (at === -1) {
+					return { type: "response", command: "get_entries", success: false, error: `Entry not found: ${since}` };
+				}
+				return {
+					type: "response",
+					command: "get_entries",
+					success: true,
+					data: { entries: this.entries.slice(at + 1), leafId: null },
+				};
+			}
 			case "abort":
 				return { type: "response", command: command.type, success: true };
 			default:
@@ -121,6 +165,7 @@ class FakeClient {
 
 	endInput(): void {
 		this.endInputCalls++;
+		this.log.push("endInput");
 		this.emitExit(0);
 	}
 
@@ -665,5 +710,385 @@ describe("AgentProcess — stop", () => {
 
 		const completion = await completionPromise;
 		assert.equal(completion.status, "stopped");
+	});
+});
+
+// Issue #80: a child's own spend is only readable from its own session, and
+// only while it is alive — so WHAT gets asked and WHEN is the whole wiring.
+describe("AgentProcess — usage accounting", () => {
+	// Session entries carry an id in pi; it is the billing cursor (`since`), so
+	// a fixture without one would read as "cannot be positioned" and bill nothing.
+	let seq = 0;
+	const settledTurn = () => ({
+		id: `t${++seq}`,
+		type: "message",
+		message: { role: "assistant", provider: "p", model: "m" },
+	});
+
+	/** One record as pi receives it (the appendUsage argument). */
+	type Appended = { kind: string; provider: string; model: string; usage: unknown; note?: string };
+
+	/** A turn that actually spent something — a zero-usage turn writes no bucket. */
+	const spentTurn = () => ({
+		id: `t${++seq}`,
+		type: "message",
+		message: {
+			role: "assistant",
+			provider: "p",
+			model: "m",
+			usage: {
+				input: 10,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 12,
+				cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+			},
+		},
+	});
+
+	/** A turn whose input tokens are exactly `input` — what the cursor tests
+	 *  count, so the assertions read as token numbers rather than as ids. */
+	const spend = (input: number) => ({
+		id: `s${++seq}`,
+		type: "message",
+		message: {
+			role: "assistant",
+			provider: "p",
+			model: "m",
+			usage: {
+				input,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: input,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		},
+	});
+
+	/** A handle that only records — the billing write is what these tests read. */
+	const sinkFor = (records: Appended[]) =>
+		({
+			appendUsage: (record: Appended): void => {
+				records.push(record);
+			},
+		}) as never;
+
+	it("gives the client a line cap big enough for a whole session", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+
+		// `get_entries` answers with the entire session in ONE line; the 1 MiB
+		// default dropped it and the read timed out (measured at 1.17 MB). This
+		// is the wiring, not the option — deleting the line breaks billing only
+		// on sessions big enough that no small test would notice.
+		assert.equal(fake.options?.maxLineChars, 64 * 1024 * 1024);
+	});
+
+	it("does not bill into a later conversation", async () => {
+		writeState({ ended: false, pi: {} } as unknown as never);
+		try {
+			const { agent, fake } = makeAgent({ cwd: "/tmp" });
+			await agent.spawnAndSend("do it");
+			fake.entries = [spend(10)];
+
+			// A read that was already in flight when the session was replaced comes
+			// back to a state whose `ended` was reset by the successor. `ended` cannot
+			// tell those apart; the generation can — and without it this bill lands in
+			// the NEXT conversation's file.
+			const state = readState();
+			assert.ok(state, "the fixture wrote a state for the spawn");
+			state.convGen++;
+			fake.log.length = 0;
+			// No sink: a sink means "this handle is valid for this session", which
+			// is exactly what a stale conversation cannot claim.
+			await agent.accountUsage();
+
+			assert.deepEqual(fake.log, [], "no read for a conversation that is gone");
+		} finally {
+			clearState();
+		}
+	});
+
+	it("reads the child's session when a turn ends", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		fake.entries = [settledTurn()];
+		fake.log.length = 0;
+
+		const completionPromise = agent.waitForCompletion();
+		fake.emitSettled();
+		await completionPromise;
+
+		assert.ok(fake.log.includes("get_entries"), "the completion path bills what the turn spent");
+	});
+
+	it("reads the child before its stdin is closed (agent_stop)", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		fake.entries = [settledTurn()];
+		fake.log.length = 0;
+
+		await agent.stop();
+
+		// Order is the point: after endInput the child has no session to read.
+		assert.deepEqual(fake.log, ["get_entries", "endInput"]);
+	});
+
+	it("still reads a terminal agent's session at stop (drain-held leftovers)", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const completionPromise = agent.waitForCompletion();
+		fake.emitSettled();
+		await completionPromise; // done, but grandchildren may still have spent
+
+		fake.entries = [settledTurn(), settledTurn()];
+		fake.log.length = 0;
+		await agent.stop();
+
+		// The terminal branch used to be a bare `endInput()`: what the subtree
+		// billed into this child after its turn would be lost for good.
+		assert.deepEqual(fake.log, ["get_entries", "endInput"]);
+	});
+
+	it("reads the session's history when resuming (so it is not billed twice)", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp", resumeSessionPath: "/tmp/fake.jsonl" });
+		fake.entries = [settledTurn(), settledTurn()];
+
+		await agent.spawnAndSend("do it");
+
+		assert.deepEqual(fake.log, ["prompt", "get_state", "get_entries"]);
+	});
+
+	it("does not read the session at spawn when the agent is fresh", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		assert.deepEqual(fake.log, ["prompt", "get_state"]);
+	});
+
+	// session_shutdown bills one last turn with a handle it captured itself, on
+	// a bound of its own choosing — both are the caller's, not the state's.
+	it("writes through an explicit sink (the handle shutdown still holds)", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		fake.entries = [spentTurn()];
+
+		const records: Appended[] = [];
+		await agent.accountUsage({
+			appendUsage: (record: Appended): void => {
+				records.push(record);
+			},
+		} as never);
+
+		assert.equal(records.length, 1);
+		assert.equal(records[0].provider, "p");
+		assert.equal(records[0].model, "m");
+	});
+
+	it("passes its timeout to the RPC (a wedged child cannot hold the exit)", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		fake.entries = [spentTurn()];
+		fake.timeouts.length = 0;
+
+		await agent.accountUsage(undefined, 1500);
+
+		assert.deepEqual(fake.timeouts, [{ type: "get_entries", timeoutMs: 1500 }]);
+	});
+
+	it("sends `since` for the second read and bills only what came after it", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const first = spend(10);
+		fake.entries = [first];
+
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 1);
+		assert.equal((records[0].usage as { input: number }).input, 10);
+
+		// The turn spent more; the child hands back only the tail (as pi does).
+		fake.entries = [first, spend(7)];
+		await agent.accountUsage(sinkFor(records));
+
+		const reads = fake.commands.filter((c) => c.type === "get_entries") as Array<{ since?: string }>;
+		assert.deepEqual(
+			reads.map((c) => c.since),
+			[undefined, (first as { id: string }).id],
+			"the first read is whole, every later one starts at the cursor",
+		);
+		assert.equal(records.length, 2);
+		assert.equal((records[1].usage as { input: number }).input, 7, "the history is not read again");
+	});
+
+	it("bounds an incremental read at 1.5s and leaves the first (whole) read at the default", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const first = spend(10);
+		fake.entries = [first];
+
+		fake.timeouts.length = 0;
+		await agent.accountUsage();
+		fake.entries = [first, spend(7)];
+		await agent.accountUsage();
+
+		assert.deepEqual(fake.timeouts, [
+			{ type: "get_entries", timeoutMs: undefined },
+			{ type: "get_entries", timeoutMs: 1500 },
+		]);
+	});
+
+	it("bills nothing when the same tail comes back twice", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const [a, b] = [spend(10), spend(5)];
+		fake.entries = [a, b];
+
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal((records[0].usage as { input: number }).input, 15);
+
+		// Cursor sits at the END of the answer: the child ignored `since`, or the
+		// same tail was handed to us twice. Nothing after it, nothing to bill.
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 1, "the tail is not billed twice");
+	});
+
+	it("bills only what follows a cursor that sits mid-list", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+
+		// First read: two turns, so the cursor ends up on the SECOND one — never
+		// at index 0, which is the only position a "does the first entry equal the
+		// cursor" implementation can recognise.
+		const [older, cursor] = [spend(1), spend(2)];
+		fake.entries = [older, cursor];
+
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal((records[0].usage as { input: number }).input, 3);
+
+		// A full answer whose cursor sits in the middle (the child ignored
+		// `since`): everything up to and including it is history; only the tail
+		// is new.
+		fake.entries = [older, cursor, spend(7)];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 2);
+		assert.equal((records[1].usage as { input: number }).input, 7);
+	});
+	it("bills nothing and keeps the cursor when an incremental read fails", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		await agent.spawnAndSend("do it");
+		const first = spend(10);
+		fake.entries = [first];
+
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 1);
+
+		fake.entries = [first, spend(7)];
+		fake.entriesFail = true;
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 1, "a failed read bills nothing");
+
+		// The next read asks from the SAME cursor and bills only 7 — not 10 + 7.
+		fake.entriesFail = false;
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 2);
+		assert.equal((records[1].usage as { input: number }).input, 7);
+	});
+
+	// F2, measured: a resumed session's baseline read that fails left the cursor
+	// at zero, so the first bill wrote the whole history out again (history 300
+	// input + this turn 7 → 307). Fail closed instead.
+	it("bills nothing for the whole run when the resume baseline cannot be read", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp", resumeSessionPath: "/tmp/fake.jsonl" });
+		fake.entriesFail = true;
+		fake.entries = [spend(300)];
+
+		const started = await agent.spawnAndSend("do it");
+		assert.deepEqual(started, { ok: true }, "a baseline failure is not a spawn failure");
+
+		// This run's own turn lands; the read still fails (or works, it must not
+		// matter: the baseline is gone for good).
+		fake.entriesFail = false;
+		fake.entries = [spend(300), spend(7)];
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		await agent.accountUsage(sinkFor(records));
+
+		assert.equal(records.length, 0, "no baseline, no bill — the history would be counted twice");
+	});
+
+	// F2's sibling: the baseline read times out instead of erroring.
+	it("gives the run up when the resume baseline times out", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp", resumeSessionPath: "/tmp/fake.jsonl" });
+		fake.entries = [spend(300)];
+		const original = fake.sendCommand.bind(fake);
+		fake.sendCommand = async (command: { type: string; message?: string; since?: string }) => {
+			if (command.type === "get_entries") throw new Error('RPC timeout waiting for "get_entries" response');
+			return original(command);
+		};
+
+		await agent.spawnAndSend("do it");
+		const records: Appended[] = [];
+		await agent.accountUsage(sinkFor(records));
+		assert.equal(records.length, 0);
+	});
+
+	// S3: the exit path bills every tracked agent through the handle it captured,
+	// then stops them (hardStop → accountUsage). That second read is pointless —
+	// without a handle the write is dropped anyway — so it must not happen.
+	it("does not read a dead conversation's child when it has no handle to write through", async () => {
+		writeState({ ended: true, pi: null } as unknown as never);
+		try {
+			const { agent, fake } = makeAgent({ cwd: "/tmp" });
+			await agent.spawnAndSend("do it");
+			fake.entries = [spend(10)];
+			fake.log.length = 0;
+
+			await agent.accountUsage();
+
+			assert.deepEqual(fake.log, [], "the exit path already billed this agent");
+		} finally {
+			clearState();
+		}
+	});
+
+	// …but the reload window looks like "no handle" too, and there the write is
+	// parked in `deferred` for the successor: the read must happen.
+	it("still reads during a reload's detached window (no handle, not ended)", async () => {
+		writeState({ ended: false, pi: null } as unknown as never);
+		try {
+			const { agent, fake } = makeAgent({ cwd: "/tmp" });
+			await agent.spawnAndSend("do it");
+			fake.entries = [spend(10)];
+			fake.log.length = 0;
+
+			await agent.accountUsage();
+
+			assert.deepEqual(fake.log, ["get_entries"]);
+		} finally {
+			clearState();
+		}
+	});
+
+	it("still reads with a caller-held sink, even when the conversation is over", async () => {
+		writeState({ ended: true, pi: null } as unknown as never);
+		try {
+			const { agent, fake } = makeAgent({ cwd: "/tmp" });
+			await agent.spawnAndSend("do it");
+			fake.entries = [spend(10)];
+			fake.log.length = 0;
+
+			const records: Appended[] = [];
+			await agent.accountUsage(sinkFor(records));
+
+			assert.deepEqual(fake.log, ["get_entries"]);
+			assert.equal(records.length, 1);
+		} finally {
+			clearState();
+		}
 	});
 });

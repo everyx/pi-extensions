@@ -2,6 +2,9 @@
 // Protocol: echo each command back with a per-type delay — responses may
 // arrive out of order relative to requests, exactly like the real child.
 //
+// Special command type "huge" answers with one legal but very large response
+// line (`get_entries` on a big session is exactly that: single-line JSON whose
+// size grows with the session file).
 // Special command type "split_utf8" writes one response whose UTF-8 bytes are
 // split mid-multibyte-character across two stdout chunks (the regression test
 // for the StringDecoder double-decode bug).
@@ -12,6 +15,18 @@ const DELAYS = { get_state: 60, abort: 40 };
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
 	const cmd = JSON.parse(line);
+
+	if (cmd.type === "huge") {
+		const payload = JSON.stringify({
+			id: cmd.id,
+			type: "response",
+			command: "huge",
+			success: true,
+			data: { pad: "x".repeat(cmd.bytes) },
+		});
+		process.stdout.write(`${payload}\n`);
+		return;
+	}
 
 	if (cmd.type === "split_utf8") {
 		// Cut after the first byte of "文" (3-byte char): first chunk ends with

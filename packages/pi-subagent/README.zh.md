@@ -163,7 +163,7 @@ LLM 通过 `promptSnippet` + `promptGuidelines`（系统提示注入）获得使
 - **发消息/停止** — `agent_send` 向子进程 stdin 投递消息（运行中入队，当前 turn settled 后送达）；`agent_stop` 关闭 stdin 优雅退出。两者对运行中的 agent 都适用。
 - **Persistent idle** — `persistent: true` 时子进程完成后驻留 idle（零 token）；之后 `agent_send` 可唤醒继续同一上下文，`agent_stop` 结束。完成通知与 widget 行带 `idle` 标记。
 - **Attach / 复盘** — sub-agent 会话存储在 `<agent 目录>/subagent-sessions/`（见[配置](#配置)）。在主会话里找到 session 路径（agent_spawn 调用结果或完成通知卡片），执行 `pi --session <path>`——通知里也带 path，直接问 LLM 也行。
-- **Graceful turn limits（默认不限，opt-in）** — 不设隐藏 deadline：子 agent 一直跑到完成或被停，除非你传 `timeoutMs`。不做 token 限制——用量仅通知卡统计。
+- **Graceful turn limits（默认不限，opt-in）** — 不设隐藏 deadline：子 agent 一直跑到完成或被停，除非你传 `timeoutMs`。不做 token 限制——用量既显示在通知卡上，也**记进本会话自己的总计**：footer 的 cost、`/session` 的 cost 总计与按模型拆分。也就是说 footer 覆盖的是整棵树的模型调用，不只是顶层。两类刻意不重复记账：摘要/压缩的用量（没有模型身份）与 resume 会话的历史（在它跑过的地方已经算过）；退出时仍在跑的代理有约 1.5s 上报它最后一轮，整个退出最多等约 2s。
 
 ## 嵌套 sub-agent
 

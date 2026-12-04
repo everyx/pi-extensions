@@ -25,13 +25,16 @@ import { type NotificationAgent, notifyCompletion } from "./notification.js";
 import type { PendingReport } from "./pending.js";
 import { shared } from "./state.js";
 
-/** What a wake report needs from a live process — the two RPC calls included. */
+/** What a wake report needs from a live process — the three RPC calls included. */
 export interface WakeAgent extends NotificationAgent {
 	readonly startedAt: number;
 	readonly sessionPath?: string;
 	readonly sessionId?: string;
 	lastOutput(): Promise<string>;
 	getStats(): Promise<{ tokens: number; toolUses: number } | null>;
+	/** Bill the turn's spend into the parent's totals (AgentProcess.accountUsage).
+	 *  A rejection here must never cost the report — the caller swallows it. */
+	accountUsage(): Promise<void>;
 }
 
 /** Where a failed wake turn's leftovers are cleaned up. */
@@ -100,7 +103,16 @@ export function redeliverReport(report: PendingReport): void {
  */
 export async function notifyWake(agent: WakeAgent, status: "completed" | "failed", gen: number): Promise<void> {
 	if (shared().convGen !== gen) return;
-	const [output, stats] = await Promise.all([agent.lastOutput(), agent.getStats()]);
+	// The bill is a third independent round-trip, so it goes out WITH the other
+	// two instead of adding a serial hop to every wake turn. A wake turn is a
+	// terminal state like any other and this is the only place it gets billed
+	// (issue #80); the swallowed rejection is what keeps a failed bill from
+	// costing the report, which is the thing the user is waiting for.
+	const [, output, stats] = await Promise.all([
+		agent.accountUsage().catch(() => {}),
+		agent.lastOutput(),
+		agent.getStats(),
+	]);
 	if (shared().convGen !== gen) return;
 	deliverNotification(agent, {
 		status,

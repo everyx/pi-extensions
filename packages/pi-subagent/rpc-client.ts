@@ -13,8 +13,9 @@
  * bets on a 100ms setTimeout for readiness, and SIGTERM→SIGKILLs on stop.
  * We only need a small, honest subset of the protocol.
  *
- * Stateful (spawns a real process) → not unit tested; see protocol.ts for
- * the tested pure layer and agent-process.ts for the testable semantics.
+ * Stateful (spawns a real process) → tested against a mock child
+ * (test/fixtures/rpc-mock.js). See protocol.ts for the tested pure layer and
+ * agent-process.ts for the testable semantics.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -30,6 +31,11 @@ export interface RpcClientOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Test seam: executable to spawn (default "pi"). When set, `args` are used verbatim (no --mode rpc). */
 	command?: string;
+	/** Longest response line accepted, counted in UTF-16 code units (what
+	 *  `String.length` reports — CJK or emoji cost more real bytes per unit).
+	 *  `get_entries` answers with the whole session on ONE line, so its caller
+	 *  raises this (agent-process.ts); every other command keeps the default. */
+	maxLineChars?: number;
 	onEvent?: (event: RpcEvent) => void;
 	/** Called once when the child exits (any reason). */
 	onExit?: () => void;
@@ -82,9 +88,13 @@ const RESPONSE_TIMEOUT_MS = 10_000;
 /**
  * Single-line output cap: a pathological (or buggy) child spewing one huge
  * line would otherwise grow `buffer` without bound. Lines past this are
- * dropped at the line boundary; individual real lines are far smaller.
+ * dropped at the line boundary.
+ *
+ * The default is a transport default, not a protocol limit: one command in this
+ * protocol (`get_entries`) legitimately answers with a line as big as the
+ * session file, so its caller passes `maxLineChars` instead of raising this.
  */
-const MAX_LINE_BUFFER = 1024 * 1024;
+const MAX_LINE_CHARS = 1024 * 1024;
 
 /** Stderr capture cap — only used for error messages on exit. */
 const MAX_STDERR = 64 * 1024;
@@ -102,6 +112,7 @@ export class RpcClient {
 	private readonly decoder = new StringDecoder("utf8");
 	private seq = 0;
 	private buffer = "";
+	private readonly maxLineChars: number;
 	private stderr = "";
 	private closed = false;
 	private exitPromise: Promise<{ code: number | null; signal: string | null }>;
@@ -109,6 +120,7 @@ export class RpcClient {
 
 	constructor(options: RpcClientOptions) {
 		this.options = options;
+		this.maxLineChars = options.maxLineChars ?? MAX_LINE_CHARS;
 		this.exitPromise = new Promise((resolve) => {
 			this.resolveExit = resolve;
 		});
@@ -164,8 +176,11 @@ export class RpcClient {
 		return this.exitPromise;
 	}
 
-	/** Send one command and await its correlated response. */
-	sendCommand(command: RpcCommand): Promise<RpcResponse> {
+	/** Send one command and await its correlated response.
+	 *  `timeoutMs` overrides the default wait: session shutdown bills a last
+	 *  turn on the way out, where the default 10s per agent is the cost of a
+	 *  wedged child holding pi's exit. */
+	sendCommand(command: RpcCommand, timeoutMs = RESPONSE_TIMEOUT_MS): Promise<RpcResponse> {
 		// Unique per-command id: the pending map is keyed by id and the child
 		// echoes it back — a shared id (e.g. the agent id) would let a later
 		// command steal an earlier waiter and mismatch responses.
@@ -174,7 +189,7 @@ export class RpcClient {
 			const timer = setTimeout(() => {
 				this.pending.delete(cmd.id);
 				reject(new Error(`RPC timeout waiting for "${command.type}" response`));
-			}, RESPONSE_TIMEOUT_MS);
+			}, timeoutMs);
 
 			this.pending.set(cmd.id, { resolve, reject, timer });
 			const stdin = this.proc.stdin;
@@ -229,17 +244,24 @@ export class RpcClient {
 
 	private onData(chunk: Buffer): void {
 		this.buffer += this.decoder.write(chunk);
-		if (this.buffer.length > MAX_LINE_BUFFER) {
-			// A single unterminated line exceeded the cap — drop it rather than
-			// grow without bound (the framing is still recovered at the next \n).
-			this.buffer = "";
-		}
+		// Split complete lines first: a chunk can end mid-line, and dropping the
+		// whole buffer would throw away responses that already arrived complete
+		// beside an oversized one.
 		for (;;) {
 			const idx = this.buffer.indexOf("\n");
 			if (idx === -1) break;
 			const line = this.buffer.slice(0, idx);
 			this.buffer = this.buffer.slice(idx + 1);
+			// Judged per line, not per chunk: the same response must be dropped
+			// whether it arrived in one write or twenty.
+			if (line.length > this.maxLineChars) continue;
 			this.handleLine(line);
+		}
+		if (this.buffer.length > this.maxLineChars) {
+			// One unterminated line exceeded the cap — drop it rather than grow
+			// without bound (framing is recovered at the next \n; the fragment that
+			// follows it is unparseable and handled as garbage).
+			this.buffer = "";
 		}
 	}
 

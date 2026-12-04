@@ -107,6 +107,26 @@ const REDELIVERY_DELAY_MS = 500;
  *  purpose: the failure it prevents is a leak, not a stall. */
 const ORPHAN_GRACE_MS = 120_000;
 
+/** How long session shutdown waits for each running agent to report its last
+ *  turn's spend. Deliberately well under the 10s RPC default: exit is stuck on
+ *  this path, one call per agent, and the numbers it recovers are a
+ *  convenience for `/session` — a wedged child must not add 10s per agent to
+ *  the user's exit. 1.5s covers a healthy child's incremental `get_entries`; a
+ *  child too big or too wedged to answer in that window loses the record, and
+ *  losing it is what this bound buys. */
+const SHUTDOWN_BILL_TIMEOUT_MS = 1500;
+
+/**
+ * Hard ceiling on the whole billing step above.
+ *
+ * `Promise.all` already bounds it at 1.5s — but only as long as every
+ * implementation of the seam honours the timeout it is given. This is the
+ * structural version: however `accountUsage` is written (a promise that never
+ * settles, a future caller that forgets the bound), the session still stops its
+ * agents within ~2s of shutdown starting.
+ */
+const SHUTDOWN_BILL_WAIT_MS = 2000;
+
 /**
  * The widget, the queued lines and the child→parent UI handle live on the
  * shared state rather than in module bindings — `/reload` re-imports this
@@ -972,12 +992,45 @@ export default function (pi: ExtensionAPI) {
 		// waiter is released by liveTree.clear() below), and that chain would
 		// otherwise notify a runner pi has already invalidated.
 		const s = shared();
+		// The handle is still good for the instant the bills below need, so it is
+		// captured before the state gives it up. Order matters three ways:
+		// `ended`/`convGen` must flip first (their job is to suppress notifications
+		// into a conversation that is over, and stop()'s own finish chains rely on
+		// it), `s.pi` must be gone before the next session adopts (nobody may route
+		// through a dead runner), and the billing must still happen — which is only
+		// possible because writeBuckets takes this handle explicitly instead of
+		// reading a state that, by then, no longer has one.
+		const handle = s.pi;
 		s.ended = true;
 		s.pi = null;
 		// The next conversation gets its own generation: callbacks born in this one
 		// (a child's last stdout bytes, a held agent's finish chain, a pending
 		// retry) must not act on state that has since been adopted and reset.
 		s.convGen++;
+
+		// A still-running agent's current turn is billed HERE, through the captured
+		// handle: by the time stop() runs, the shared state has no handle to write
+		// through and the child's session is about to become unreadable. A
+		// completed turn was already billed on its completion path, and the cursor
+		// makes a second attempt a no-op. Bounded twice — the timeout passed here
+		// and the race below — and failures swallowed: exit waits on this, and a
+		// lost record is the cheaper failure.
+		if (handle) {
+			const running = registry.tracked();
+			const bills = Promise.all(
+				running.map((a) => (a.accountUsage?.(handle, SHUTDOWN_BILL_TIMEOUT_MS) ?? Promise.resolve()).catch(() => {})),
+			);
+			// Racing the bills, not relying on them: exit must not be held by an
+			// implementation that never settles (see SHUTDOWN_BILL_WAIT_MS).
+			let timer: NodeJS.Timeout | undefined;
+			await Promise.race([
+				bills,
+				new Promise((resolve) => {
+					timer = setTimeout(resolve, SHUTDOWN_BILL_WAIT_MS);
+				}),
+			]);
+			clearTimeout(timer);
+		}
 
 		// Graceful stop of every tracked agent. Children exit on their own
 		// (stdin EOF → rpc shutdown) even if the parent dies first, because

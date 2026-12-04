@@ -17,11 +17,14 @@
  */
 
 import { existsSync, statSync } from "node:fs";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentTreeEvent } from "./event-interpret.js";
 import { type AgentActivity, interpretEvent } from "./event-interpret.js";
 import type { AgentMessage, RpcCommand, RpcEvent } from "./protocol.js";
 import { RpcClient, type RpcClientOptions } from "./rpc-client.js";
+import { readState } from "./state.js";
 import type { RenderEvent } from "./types.js";
+import { UsageLedger } from "./usage-accounting.js";
 
 /**
  * What ended the run, for the endings that cannot say so themselves.
@@ -199,6 +202,33 @@ interface AgentProcessDeps {
 const DEFAULT_ABORT_SETTLE_GRACE_MS = 30_000;
 const STOP_GRACE_MS = 5_000;
 
+/**
+ * How long an INCREMENTAL usage read (`get_entries` with `since`) may take.
+ *
+ * A healthy child answers in a few round-trips because the answer is only the
+ * tail. The FIRST read of a session has no cursor to send, so it is the whole
+ * file and keeps the RPC default (10s) — its size, not our patience, decides.
+ */
+const USAGE_INCREMENTAL_TIMEOUT_MS = 1_500;
+
+/** Ceiling for a bill that runs where the child may not answer at all
+ *  (`agent_stop`, session shutdown). Measured: a dropped response here used to
+ *  cost 10s of `agent_stop` plus 5s of stop grace, with nothing billed. */
+const USAGE_STOP_TIMEOUT_MS = 1_500;
+
+/**
+ * Line cap for the child's stdout, raised from the client's 1 MiB default.
+ *
+ * `get_entries` is the one command whose response is proportional to the
+ * session file (pi serializes it as a single JSONL line). Measured: a 1.17 MB
+ * session exceeded the default cap, the line was dropped, and the read timed
+ * out — so the children that spent the MOST were the ones never billed (68 of
+ * 1769 local sessions are over 1 MiB, the largest 14.8 MB). 64 MiB covers the
+ * largest session seen with room for a very long transcript, while still
+ * bounding a runaway child.
+ */
+const MAX_RESPONSE_LINE_CHARS = 64 * 1024 * 1024;
+
 // The only task-level limit is the opt-in timeoutMs: the Agent tool passes
 // it when the caller wants a bound — the default is no limit (a Pi extension
 // should not impose hidden deadlines on sub-agents).
@@ -320,6 +350,15 @@ export class AgentProcess {
 	private latestActivity: AgentActivity | null = null;
 	/** Ordered activity stream — accumulated from RPC events at the source. */
 	private events: RenderEvent[] = [];
+	/** The conversation this process was spawned in. A bill that comes back under
+	 *  a different generation belongs to a session file that is no longer ours. */
+	private readonly convGen: number | undefined;
+	/** This child session's billing cursor — how far into it the parent's totals
+	 *  have been billed (usage-accounting.ts). */
+	private readonly usage: UsageLedger;
+	/** This child continues an existing session file (its history is billed
+	 *  elsewhere — see spawnAndSend). */
+	private readonly resumed: boolean;
 
 	sessionPath?: string;
 	sessionId?: string;
@@ -327,6 +366,9 @@ export class AgentProcess {
 	constructor(options: AgentProcessOptions, deps: AgentProcessDeps = {}) {
 		this.agentId = options.agentId;
 		this.label = options.label;
+		this.usage = new UsageLedger(options.label);
+		this.convGen = readState()?.convGen;
+		this.resumed = Boolean(options.resumeSessionPath);
 		this.timeoutMs = options.timeoutMs;
 		this.abortSettleGraceMs = options.abortSettleGraceMs ?? DEFAULT_ABORT_SETTLE_GRACE_MS;
 		this.model = options.model;
@@ -344,6 +386,7 @@ export class AgentProcess {
 			args,
 			cwd: options.cwd,
 			env: options.env,
+			maxLineChars: MAX_RESPONSE_LINE_CHARS,
 			onEvent: (event) => this.onEvent(event),
 			onExit: () => {
 				// Process died (any reason): release everyone waiting on settle.
@@ -375,6 +418,24 @@ export class AgentProcess {
 		if (data) {
 			this.sessionPath = data.sessionFile;
 			this.sessionId = data.sessionId;
+		}
+
+		// A resumed session was billed where it ran; only what THIS run adds
+		// belongs to this conversation. Read now, before the first assistant
+		// message lands — the prompt is already out, so this is the earliest
+		// moment the session exists, and a fast child could still beat us (an
+		// under-count of one turn, the harmless direction).
+		if (this.resumed) {
+			const entries = await this.sendData<{ entries?: unknown[] }>({ type: "get_entries" });
+			if (entries && Array.isArray(entries.entries)) {
+				this.usage.baseline(entries.entries);
+			} else {
+				// Fail closed. Without a baseline the first bill counts the whole
+				// resumed history as this run's spend — measured: 300 cached input
+				// tokens of history plus 7 new ones written out as 307. No bill at
+				// all is the direction that stays correct.
+				this.usage.disable();
+			}
 		}
 
 		this.status = "running";
@@ -426,9 +487,66 @@ export class AgentProcess {
 		};
 	}
 
+	/**
+	 * Bill the model usage this child's own session recorded into the parent's
+	 * session totals (usage-accounting.ts owns what that means).
+	 *
+	 * Reads the child, so it only works while the child is alive — and it is
+	 * idempotent by cursor (`since` + `lastId`), which is what lets every
+	 * terminal path call it without worrying about which one gets there first.
+	 *
+	 * `sink` is for the one caller whose handle is about to disappear: session
+	 * shutdown writes through the handle it captured, because the shared state
+	 * has none by then (usage-accounting.ts says why that write is legal).
+	 * `timeoutMs` bounds the read, so a wedged child cannot hold the exit.
+	 */
+	async accountUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
+		// `sink` means the caller holds a handle valid for THIS session and is
+		// already inside a path that knows the conversation is ending (shutdown);
+		// every other caller has to prove it still belongs to the conversation the
+		// read started in.
+		if (!sink) {
+			const state = readState();
+			if (state) {
+				// A conversation that is over has no handle, and the exit path has
+				// already billed this agent through the handle it captured — the
+				// answer here would be read and thrown away. Measured: every tracked
+				// agent was read twice at quit.
+				if (state.ended) return;
+				// `ended` alone is not enough: the successor RESETS it while
+				// adopting, so a read that outlives a session switch would come back
+				// to a live state and bill one conversation's spend into the next
+				// one's file. The generation is the thing that never goes back.
+				if (state.convGen !== this.convGen) return;
+			}
+		}
+		// A run whose baseline could not be read has given billing up; reading the
+		// whole session again only to throw it away costs a timeout per terminal
+		// path on exactly the sessions that are large enough to fail.
+		if (this.usage.disabled) return;
+		try {
+			const since = this.usage.since;
+			const command: RpcCommand = since === undefined ? { type: "get_entries" } : { type: "get_entries", since };
+			const data = await this.sendData<{ entries?: unknown[] }>(
+				command,
+				timeoutMs ?? (since === undefined ? undefined : USAGE_INCREMENTAL_TIMEOUT_MS),
+			);
+			// A read that failed (timeout, dead child, an id the child does not
+			// know) leaves the cursor exactly where it was: the next read asks from
+			// the same id, so nothing is billed twice and nothing is dropped
+			// silently.
+			if (!data || !Array.isArray(data.entries)) return;
+			this.usage.account(data.entries, sink);
+		} catch {
+			// Callers await this in front of work that matters more than the
+			// record (a report, a stop, pi's exit); the ledger already swallows
+			// its own failures, so only a surprise lands here.
+		}
+	}
+
 	/** sendCommand → typed response payload (null on failure/timeout/empty). */
-	private async sendData<T>(command: RpcCommand): Promise<T | null> {
-		const response = await this.client.sendCommand(command).catch(() => null);
+	private async sendData<T>(command: RpcCommand, timeoutMs?: number): Promise<T | null> {
+		const response = await this.client.sendCommand(command, timeoutMs).catch(() => null);
 		if (!response?.success || !response.data) return null;
 		return response.data as T;
 	}
@@ -488,6 +606,8 @@ export class AgentProcess {
 			}),
 		);
 		const stats = await this.getStats();
+		// A turn ended: what it spent belongs to the parent's totals (issue #80).
+		await this.accountUsage();
 		return {
 			status: this.status,
 			output: finalOutput,
@@ -508,7 +628,12 @@ export class AgentProcess {
 	 */
 	async stop(): Promise<void> {
 		if (this.done) {
-			// Already terminal — just ensure the child is gone.
+			// Terminal already — but "done" is not "idle": an agent the drain
+			// rule held kept working after its turn, and this is the last moment
+			// its session is readable. Bill whatever arrived since, then let go —
+			// on the same bound as the hard stop, because a caller waiting on
+			// `agent_stop` must not inherit an unresponsive child's timeout.
+			await this.accountUsage(undefined, USAGE_STOP_TIMEOUT_MS);
 			this.client.endInput();
 			return;
 		}
@@ -518,6 +643,10 @@ export class AgentProcess {
 
 	/** stdin EOF + SIGTERM fallback; waits for the child to exit. */
 	private async hardStop(): Promise<void> {
+		// Here too, because the timeout escalation reaches the hard stop without
+		// passing through stop(): bill the child while it can still answer — and
+		// on a bound, since a child that does not answer is WHY this path exists.
+		await this.accountUsage(undefined, USAGE_STOP_TIMEOUT_MS);
 		this.status = "stopped";
 		this.done = true;
 		this.client.endInput();
