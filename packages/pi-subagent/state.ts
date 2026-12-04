@@ -29,6 +29,7 @@ import type { LiveTree } from "./live-tree.js";
 import type { PendingReports } from "./pending.js";
 import type { AgentRegistry } from "./registry.js";
 import type { TreeTelemetry } from "./tree-display.js";
+import { resetUsageSwitch } from "./usage-accounting.js";
 import type { AgentWidget } from "./widget.js";
 
 /** The narrow handle tree telemetry and @parent messages go out through. */
@@ -69,6 +70,11 @@ export interface SubagentState {
 	 *  job — a successor resets it, and the old conversation's last bytes can be
 	 *  dispatched after the successor has taken over. */
 	convGen: number;
+	/** The periodic usage sweep (index.ts startUsageScan). Lives on the shared
+	 *  state rather than in a module binding for the reload's sake: a successor
+	 *  that finds a sweep already armed must not arm a second one, and the
+	 *  departing instance clears this handle when the conversation ends. */
+	usageScan?: NodeJS.Timeout;
 }
 
 /** One process, one key: module identity changes across reloads, this does not. */
@@ -80,10 +86,19 @@ export function readState(): SubagentState | null {
 }
 
 /** Forget the parked state — tests start from the same clean process a fresh
- *  pi would see. Nothing in production calls this. */
+ *  pi would see. Nothing in production calls this.
+ *
+ *  A sweep armed for that state dies with it: the state is the only handle to
+ *  the timer, and there is one global slot, so a timer left armed would tick
+ *  against whatever state the next test parks. */
 export function clearState(): void {
 	const box = globalThis as unknown as Record<symbol, SubagentState | undefined>;
+	const parked = box[KEY];
+	if (parked?.usageScan) clearInterval(parked.usageScan);
 	delete box[KEY];
+	// A fresh process would also re-read its environment, so the resolved switch
+	// goes with the rest. Production never calls this.
+	resetUsageSwitch();
 }
 
 export function writeState(state: SubagentState): void {

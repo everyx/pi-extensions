@@ -95,6 +95,7 @@ Pi 调用 `agent_send` 向运行中的 agent 注入重定向消息（当前 turn
 |---|---|---|
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | 子 agent 会话存放目录；设置可迁移位置。`<agentDir>` 为 pi 的 agent 目录（默认 `~/.pi/agent`，遵循 pi 的 `PI_CODING_AGENT_DIR`）。 |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | 委派最多能到几层。`1` = 根派活、子执行；设 `2` 或更大才允许子 agent 再派。到了上限的会话根本没有 `agent_spawn` 工具。 |
+| `PI_SUBAGENT_USAGE` | 开启 | 记账总开关，进程启动时读一次。设 `off`（不分大小写）则整条链路关闭：子代理的花费不再记进本会话，footer 只剩父会话自己的账。 |
 
 父进程还会给每个子进程注入 `PI_SUBAGENT_AGENT_ID` 和 `PI_SUBAGENT_DEPTH` —— 子进程靠它们知道自己的 id 和所处位置。这两个不是设置项；自己设只会让会话对自己的位置产生错误认知。
 
@@ -163,7 +164,7 @@ LLM 通过 `promptSnippet` + `promptGuidelines`（系统提示注入）获得使
 - **发消息/停止** — `agent_send` 向子进程 stdin 投递消息（运行中入队，当前 turn settled 后送达）；`agent_stop` 关闭 stdin 优雅退出。两者对运行中的 agent 都适用。
 - **Persistent idle** — `persistent: true` 时子进程完成后驻留 idle（零 token）；之后 `agent_send` 可唤醒继续同一上下文，`agent_stop` 结束。完成通知与 widget 行带 `idle` 标记。
 - **Attach / 复盘** — sub-agent 会话存储在 `<agent 目录>/subagent-sessions/`（见[配置](#配置)）。在主会话里找到 session 路径（agent_spawn 调用结果或完成通知卡片），执行 `pi --session <path>`——通知里也带 path，直接问 LLM 也行。
-- **Graceful turn limits（默认不限，opt-in）** — 不设隐藏 deadline：子 agent 一直跑到完成或被停，除非你传 `timeoutMs`。不做 token 限制——用量既显示在通知卡上，也**记进本会话自己的总计**：footer 的 cost、`/session` 的 cost 总计与按模型拆分。也就是说 footer 覆盖的是整棵树的模型调用，不只是顶层。两类刻意不重复记账：摘要/压缩的用量（没有模型身份）与 resume 会话的历史（在它跑过的地方已经算过）；退出时仍在跑的代理有约 1.5s 上报它最后一轮，整个退出最多等约 2s。
+- **Graceful turn limits（默认不限，opt-in）** — 不设隐藏 deadline：子 agent 一直跑到完成或被停，除非你传 `timeoutMs`。不做 token 限制——用量既显示在通知卡上，也**记进本会话自己的总计**：footer 的 cost、`/session` 的 cost 总计与按模型拆分。也就是说 footer 覆盖的是整棵树的模型调用，不只是顶层——而且子代理**跑的过程中**就在涨（每 5s 汇总一次），所以结束时那一次跳变最多只是最后几秒，而不是整段。两类刻意不重复记账：摘要/压缩的用量（没有模型身份）与 resume 会话的历史（在它跑过的地方已经算过）；退出时仍在跑的代理有约 1.5s 上报它最后一轮，整个退出最多等约 2s。设 `PI_SUBAGENT_USAGE=off` 关掉整套记账（见[环境变量](#环境变量)），footer 回到只算父会话自己。
 
 ## 嵌套 sub-agent
 
@@ -175,6 +176,7 @@ LLM 通过 `promptSnippet` + `promptGuidelines`（系统提示注入）获得使
 
 ## 成本与注意
 
+- **总计是要花条目的。** 每个「有新花费」的 5s 周期，都会往**本会话**追加一条 `type:"usage"`（每个模型一条；跑 20 分钟的子代理约 240 条、百 KB 量级）——这也是为什么子代理还没结束，`/session` 里就能看到部分金额。`PI_SUBAGENT_USAGE=off` 完全回到旧行为：不写条目、不读、不装定时器。
 - **Headless 下子 agent 随宿主退出**（`pi -p`）。主进程在响应结束时退出，子 agent 经 stdin EOF 被清理——从不留孤儿。因为结果靠通知送达，`pi -p` 等不到它：结果能落到常驻的 TUI 会话里。
 - **一子 agent 一进程。** 每次 spawn 都是同一种常驻 rpc 子进程。开多了 = 进程多了——请节制。
 - **结果一次性投递。** 结果只投一次；若主会话先崩，结果还在 session 文件里（`pi --session <path>`）。会话结束时仍在运行的 agent 会被写进转录，恢复后会知道它们已经不在了。

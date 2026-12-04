@@ -13,6 +13,7 @@ import { AgentProcess, type AgentProcessOptions } from "../agent-process.js";
 import type { AgentActivity } from "../event-interpret.js";
 import type { RpcClientOptions } from "../rpc-client.js";
 import { clearState, readState, writeState } from "../state.js";
+import { resetUsageSwitch } from "../usage-accounting.js";
 
 /** Programmable fake standing in for RpcClient. */
 class FakeClient {
@@ -40,6 +41,8 @@ class FakeClient {
 	/** When true, get_entries fails (a timeout, a dead child, or an id the child
 	 *  does not know — the three failures a billing read has to survive). */
 	entriesFail = false;
+	/** Held get_entries responses: the test decides when the read comes back. */
+	entriesGate: Promise<void> | null = null;
 	/** Per command, the timeout the caller asked for (undefined = client default). */
 	timeouts: Array<{ type: string; timeoutMs: number | undefined }> = [];
 	/** Everything the agent did to the child, in order — commands and the
@@ -97,6 +100,7 @@ class FakeClient {
 					data: { text: this.lastText },
 				};
 			case "get_entries": {
+				if (this.entriesGate) await this.entriesGate;
 				if (this.entriesFail) {
 					return { type: "response", command: "get_entries", success: false, error: "Entry not found: gone" };
 				}
@@ -786,6 +790,40 @@ describe("AgentProcess — usage accounting", () => {
 		assert.equal(fake.options?.maxLineChars, 64 * 1024 * 1024);
 	});
 
+	it("drops a bill whose read outlived the conversation", async () => {
+		const first = { appendUsage: (): void => void written.push("old") };
+		const second = { appendUsage: (): void => void written.push("new") };
+		const written: string[] = [];
+		writeState({ ended: false, pi: first, convGen: 7 } as unknown as never);
+		try {
+			const { agent, fake } = makeAgent({ cwd: "/tmp" });
+			await agent.spawnAndSend("do it");
+			fake.entries = [spend(10)];
+
+			// Hold the read open across a session switch: the conversation is over,
+			// the successor has adopted (which RESETS `ended`), and the state now has
+			// the next conversation's handle. A bill that only checked before the
+			// await would write this conversation's spend into the next one's file.
+			let release!: () => void;
+			fake.entriesGate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const bill = agent.accountUsage();
+			await new Promise((r) => setTimeout(r, 5));
+
+			const state = readState();
+			assert.ok(state);
+			state.convGen = 8;
+			state.pi = second as never;
+			release();
+			await bill;
+
+			assert.deepEqual(written, [], "neither conversation gets the money");
+		} finally {
+			clearState();
+		}
+	});
+
 	it("does not bill into a later conversation", async () => {
 		writeState({ ended: false, pi: {} } as unknown as never);
 		try {
@@ -865,6 +903,81 @@ describe("AgentProcess — usage accounting", () => {
 		const { agent, fake } = makeAgent({ cwd: "/tmp" });
 		await agent.spawnAndSend("do it");
 		assert.deepEqual(fake.log, ["prompt", "get_state"]);
+	});
+
+	// ── PI_SUBAGENT_USAGE=off ──────────────────────────
+	// Two paths must both die, and they are asserted separately because a switch
+	// wired into only one of them is a switch that lies: the sweep could stop
+	// while the terminal bills kept appending.
+	describe("PI_SUBAGENT_USAGE", () => {
+		const withSwitch = async (value: string, body: () => Promise<void>): Promise<void> => {
+			const before = process.env.PI_SUBAGENT_USAGE;
+			process.env.PI_SUBAGENT_USAGE = value;
+			// The switch resolves once per process; a test that changes the
+			// environment is the one thing that has to ask for a re-read.
+			resetUsageSwitch();
+			try {
+				await body();
+			} finally {
+				if (before === undefined) delete process.env.PI_SUBAGENT_USAGE;
+				else process.env.PI_SUBAGENT_USAGE = before;
+				resetUsageSwitch();
+			}
+		};
+
+		it("=off: the terminal bill reads nothing and writes nothing", async () => {
+			await withSwitch("off", async () => {
+				const { agent, fake } = makeAgent({ cwd: "/tmp" });
+				await agent.spawnAndSend("do it");
+				fake.entries = [spentTurn()];
+				fake.log.length = 0;
+				const records: Appended[] = [];
+
+				await agent.accountUsage(sinkFor(records));
+				assert.deepEqual(fake.log, [], "not even the RPC goes out");
+				assert.deepEqual(records, [], "and nothing is appended to the parent");
+
+				// The completion path too, not just an explicit call: this is the one
+				// that writes a record on every ordinary spawn.
+				const done = agent.waitForCompletion();
+				fake.emitSettled();
+				await done;
+				assert.deepEqual(
+					fake.log.filter((c) => c === "get_entries"),
+					[],
+					"a finished turn is not read either",
+				);
+				assert.deepEqual(records, []);
+			});
+		});
+
+		it("=off: a resumed spawn does not even read the baseline", async () => {
+			await withSwitch(" off ", async () => {
+				const { agent, fake } = makeAgent({ cwd: "/tmp", resumeSessionPath: "/tmp/fake.jsonl" });
+				fake.entries = [settledTurn(), settledTurn()];
+
+				await agent.spawnAndSend("do it");
+
+				// The baseline read exists to place a cursor the bill would use; with
+				// the chain off it is a whole-session round-trip for nothing.
+				assert.deepEqual(fake.log, ["prompt", "get_state"]);
+			});
+		});
+
+		it("an unreadable value is not `off` — billing stays on", async () => {
+			// A typo must be visible, not silent: read as "off" it would subtract the
+			// whole subtree from the totals with no trace anywhere.
+			await withSwitch("false", async () => {
+				const { agent, fake } = makeAgent({ cwd: "/tmp" });
+				await agent.spawnAndSend("do it");
+				fake.entries = [spentTurn()];
+				const records: Appended[] = [];
+
+				await agent.accountUsage(sinkFor(records));
+
+				assert.equal(records.length, 1, "only the documented spelling turns it off");
+			});
+		});
 	});
 
 	// session_shutdown bills one last turn with a handle it captured itself, on

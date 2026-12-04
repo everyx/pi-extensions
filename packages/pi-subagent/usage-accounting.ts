@@ -45,6 +45,55 @@ import { shared } from "./state.js";
  *  session's own words). */
 export const SUBAGENT_USAGE_KIND = "subagent";
 
+/** The switch that turns the whole chain off: `PI_SUBAGENT_USAGE=off`. */
+const USAGE_SWITCH_ENV = "PI_SUBAGENT_USAGE";
+
+/**
+ * Whether the accounting chain runs at all.
+ *
+ * `off` — trimmed and case-insensitive, so `OFF` and ` off ` count — is the ONLY
+ * value that turns it off. Unset, blank, and every other value leave it on.
+ *
+ * Read ONCE per process. It is an environment variable: the value a process
+ * started with is the value it keeps — no session switch, `/reload`, or agent
+ * lifecycle can change it, and nothing in pi offers a runtime toggle. Reading it
+ * per call would only pretend otherwise, and a switch that can drift mid-run has
+ * no coherent meaning for accounting that is supposed to be monotone.
+ *
+ * Why an unreadable value means ON: an unrecognized value is not a request to
+ * stop writing, it is a typo, and the two readings fail in opposite directions.
+ * Read as "on", the typo is visible immediately — children's spend keeps
+ * appearing in the footer and in `/session`, which is exactly the evidence the
+ * user is looking for. Read as "off", it would silently subtract the whole
+ * subtree from the totals with no trace anywhere: an under-reported cost has no
+ * error message attached to it. (`PI_READ_DOC_OCR_ENGINE` decides the other way
+ * for the same reason that does not apply here — there, guessing wrong means
+ * uploading a document.)
+ *
+ * No `false`/`0`/`no` aliases on purpose: `off` is the one documented spelling,
+ * and a second spelling is a second thing for a user to get wrong while looking
+ * exactly like the first.
+ */
+/** The parsed value, resolved on first use: a process's environment does not
+ *  change, so this is a constant that happens to be read lazily. */
+let switchCache: boolean | null = null;
+
+export function usageEnabled(): boolean {
+	switchCache ??= parseUsageSwitch(process.env[USAGE_SWITCH_ENV]);
+	return switchCache;
+}
+
+/** The one place the spelling is decided (exported for tests). */
+export function parseUsageSwitch(raw: string | undefined): boolean {
+	return (raw ?? "").trim().toLowerCase() !== "off";
+}
+
+/** Forget the resolved value so the next call re-reads the environment. Only a
+ *  test needs this: production never re-reads, because the value cannot change. */
+export function resetUsageSwitch(): void {
+	switchCache = null;
+}
+
 /** One model's total for this child. */
 export interface UsageBucket {
 	provider: string;
