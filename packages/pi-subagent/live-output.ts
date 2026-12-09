@@ -24,10 +24,16 @@ export interface LiveSurfaces {
 	tree: { activity(agent: LiveAgent): void };
 }
 
-/** What the card body may be told about a running agent's activity. The wait
- *  for a retry is excluded by the type: the card body is a replayable activity
- *  stream and a backoff sleep has no replay meaning (event-interpret.ts). */
+/** What the card body may be told about a running agent's activity. Waits
+ *  imposed by a retry backoff are excluded: the card body is a replayable
+ *  activity stream and a wait has no replay meaning (event-interpret.ts).
+ *  `NOT_FOR_CARD` is the runtime half of the same statement — the filter below
+ *  reads it instead of re-listing kinds. */
 export type CardActivity = Exclude<AgentActivity, { kind: "throttled" }>;
+
+/** Kinds that never reach the card body: text arrives through onDelta, and a
+ *  wait (retry backoff) has no replay meaning. */
+const NOT_FOR_CARD = new Set<AgentActivity["kind"]>(["text", "throttled"]);
 
 /** The spawn tool's own card. Absent for a background spawn: no card exists. */
 export interface CardSink {
@@ -39,7 +45,14 @@ export interface CardSink {
 
 export interface LiveChannels {
 	onDelta(agent: LiveAgent, delta: string): void;
-	onActivity(agent: LiveAgent, activity: AgentActivity): void;
+	/** `undefined` retracts the row's transient activity (a cleared wait). */
+	onActivity(agent: LiveAgent, activity: AgentActivity | undefined): void;
+}
+
+/** The runtime half of `CardActivity`: true when the card body can use this
+ *  activity. The set is the single list of excluded kinds. */
+function reachesCard(activity: AgentActivity): activity is CardActivity {
+	return !NOT_FOR_CARD.has(activity.kind);
 }
 
 export function createLiveChannels(opts: { surfaces: LiveSurfaces; card?: CardSink }): LiveChannels {
@@ -56,9 +69,9 @@ export function createLiveChannels(opts: { surfaces: LiveSurfaces; card?: CardSi
 		},
 		onActivity(agent, activity) {
 			publish(agent, activity);
-			// Text arrives through onDelta — the card does not need it twice. And
-			// the retry wait never reaches the card at all: CardActivity says so.
-			if (activity.kind !== "text" && activity.kind !== "throttled") opts.card?.activity(activity);
+			// Text arrives through onDelta — the card does not need it twice — and
+			// waits are not activity; `undefined` has nothing to say either.
+			if (activity && reachesCard(activity)) opts.card?.activity(activity);
 		},
 	};
 }

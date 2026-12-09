@@ -18,12 +18,13 @@ Pi has no built‑in sub‑agents. So heavy, parallel, or context‑heavy work c
 ## Features
 
 - **Quiet context** — logs, search hits, and test output stay in the child's window. You get the final result, not the churn.
-- **True parallel** — fire several background agents at once; each delivers its own notification when done. No queue, no result tool. A report that has to wait for the turn's next step shows as a dim `Agent … (queued)` line until its card lands.
+- **True parallel** — fire several background agents at once; each delivers its own notification when done. No result tool, and no agent cap unless you set one. A report that has to wait for the turn's next step shows as an `Agent … (queued)` line until its card lands — that `(queued)` is pi's message queue, a different thing from the quota queue below.
+- **Visible queue** — with a cap set, agents waiting for a slot show in the widget as `⧗ label (queued)` with a `queued (N ahead)` line under them, so a full pool reads as a queue rather than a stall; the title counts them too (`1 running · 3 queued`).
 - **Stay in control** — `agent_send` redirects a running agent (or wakes an idle one); `agent_stop` kills it. A child's message up the tree is delivered best-effort (no ack).
 - **Persistent on demand** — spawn with `persistent: true` and the child stays resident after completion: idle at zero tokens, ready to be woken by a later `agent_send` for follow‑ups in the same context — or killed by `agent_stop`.
 - **Pi‑native** — rendering, sessions, and attach all reuse pi's own mechanisms; the cards look like built‑in tools because they are.
 - **Inherit or override** — a child inherits your model and thinking level by default; override it per child. A cheap model for recon, a strong one for the build.
-- **No hidden limits** — no token ceiling, no deadline, no concurrency cap by default. An optional `timeoutMs` adds a guardrail when you want one.
+- **No hidden limits** — no token ceiling, no deadline, no agent cap by default (set `PI_SUBAGENT_MAX_AGENTS` to bound how many sub‑agents may run at once; extra spawns queue and wait). An optional `timeoutMs` adds a guardrail when you want one.
 - **Reviewable** — every session persists and is never deleted; attach any result with `pi --session <path>`.
 - **Nestable, bounded** — a child is a full pi instance, but it does not delegate further unless you raise `PI_SUBAGENT_MAX_DEPTH`. One level of delegation is the default; deeper trees are a deliberate choice.
 - **Token economy** — the system side stays lean:
@@ -40,7 +41,7 @@ pi-subagent, [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagen
 | Design stance | Minimal primitives | Full framework | Full framework |
 | Tool surface | `agent_spawn` / `agent_stop` / `agent_send` (3) | Claude Code‑style `Agent` / `get_subagent_result` / `steer_subagent` | `subagent` + management/status/control families |
 | Predefined roles | None — defined by prompt | Custom types via `.pi/agents/*.md` (frontmatter) | 8 built‑in (scout / reviewer / worker / oracle…) |
-| Parallelism | Uncap (one process per agent) | Queued, default 4 concurrent | spawn / turn / usage budgets |
+| Parallelism | Uncap by default (one process per agent; optional live‑agent cap via `PI_SUBAGENT_MAX_AGENTS`) | Queued, default 4 concurrent | spawn / turn / usage budgets |
 | Default limits | None (optional `timeoutMs`) | Graceful turn limits | turn / usage budgets |
 | Observability | pi‑native cards + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | Nesting | Opt‑in, depth cap (default 1) | Opt‑in, depth cap | Recursion guard |
@@ -96,6 +97,7 @@ Pi calls `agent_send` to inject a redirecting message into the running agent (de
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | Where sub‑agent session files live; set to relocate. `<agentDir>` follows pi's agent dir (`~/.pi/agent`, or pi's own `PI_CODING_AGENT_DIR`). |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | How deep delegation may go. `1` means the root delegates and its children execute; set `2` or more to let a sub‑agent spawn its own. A session at the cap has no `agent_spawn` tool at all. |
 | `PI_SUBAGENT_USAGE` | on | Master switch for usage accounting, read once when the process starts. Set it to `off` (case‑insensitive) to turn the whole chain off: a child's spend is no longer written into this session, and the footer goes back to the parent's own numbers. |
+| `PI_SUBAGENT_MAX_AGENTS` | unset (no cap) | Cap on how many sub‑agents of this session may be alive (running) at once, read once at process start. A positive integer makes further spawns — and `agent_send` wakes — wait in a queue instead of starting immediately; unset/`0`/anything unusable means no cap. Waiting agents are shown in the widget as `queued (N ahead)` and are still addressable: `agent_stop` cancels a *queued spawn* (never started, so it is simply dropped), while for a *queued wake* it only drops the waiting message and the agent stays idle. A queued spawn starts by itself when a slot frees. The count is per session (this process), never machine‑wide, and a waiting spawn holds no child process. |
 
 The parent also injects `PI_SUBAGENT_AGENT_ID` and `PI_SUBAGENT_DEPTH` into every child — that is how a child knows its id and where it sits. They are not settings; setting them yourself only confuses a session about its own position.
 

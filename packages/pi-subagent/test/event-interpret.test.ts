@@ -380,3 +380,17 @@ describe("tree telemetry events (TREE_STATUS_KEY)", () => {
 		assert.deepEqual(treeEvent("{not json"), []);
 	});
 });
+
+describe("interpretEvent — extension_ui_request", () => {
+	it("does not touch other keys", () => {
+		assert.deepEqual(
+			interpretEvent({
+				type: "extension_ui_request",
+				method: "setStatus",
+				statusKey: "other",
+				statusText: JSON.stringify({ op: "wait", held: 1, max: 2 }),
+			}),
+			[],
+		);
+	});
+});

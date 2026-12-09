@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { agentTitle, atId, spawnVerb, spawnView, titleFrom } from "../views.js";
+import { agentTitle, atId, sendView, spawnVerb, spawnView, stopView, titleFrom } from "../views.js";
 
 // Fold hints render through keyHint, which reads the real global theme.
 initTheme("dark");
@@ -110,6 +110,16 @@ test("a settled resume says resumed, a fresh spawn still says started", () => {
 	assert.doesNotMatch(settledHeader(false), /resumed/);
 });
 
+test("a queued spawn says queued — not started (the quota made it wait)", () => {
+	const ctx = runtime({ args: args(true) });
+	const text = spawnView
+		.renderResult({ details: { label: "counter", queued: true } } as never, options, theme, ctx)
+		.render(120)
+		.join("\n");
+	assert.match(text, /queued/);
+	assert.doesNotMatch(text, /resumed|started/);
+});
+
 test("a failure is still 'start failed' — the resume wording is about a good path", () => {
 	const ctx = runtime({ args: args(true) });
 	const text = spawnView
@@ -117,4 +127,32 @@ test("a failure is still 'start failed' — the resume wording is about a good p
 		.render(120)
 		.join("\n");
 	assert.match(text, /start failed/);
+});
+
+test("a queued agent_send says queued — the message is waiting, not delivered", () => {
+	const ctx = runtime({ args: { to: "@zoe", message: "hi" } });
+	const text = sendView
+		.renderResult(
+			{ details: { to: "zoe", label: "research", message: "hi", queued: true } } as never,
+			options,
+			theme,
+			ctx,
+		)
+		.render(120)
+		.join("\n");
+	assert.match(text, /queued/);
+	assert.doesNotMatch(text, /delivered/);
+});
+
+test("a cancelled queued wake says cancelled — the agent itself was not stopped", () => {
+	const ctx = runtime({ args: { agent_id: "@zoe" } });
+	const render = (details: Record<string, unknown>): string =>
+		stopView
+			.renderResult({ details } as never, options, theme, ctx)
+			.render(120)
+			.join("\n");
+	assert.match(render({ agentId: "zoe", label: "research", canceled: true }), /cancelled/);
+	assert.doesNotMatch(render({ agentId: "zoe", label: "research", canceled: true }), /stopped/);
+	// The ordinary stop keeps its word: the tail must not drift for everyone.
+	assert.match(render({ agentId: "zoe", label: "research" }), /stopped/);
 });

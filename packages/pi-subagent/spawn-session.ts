@@ -47,10 +47,18 @@ export interface SpawnSessionAgent {
 /** How a spawned session ended. `started` means the tool call returns now and
  *  the completion chain is the caller's via the onStarted hook. A spawn
  *  failure is the only other shape: the child never accepted the task, so
- *  there is nothing to wait for and nothing to notify. */
+ *  there is nothing to wait for and nothing to notify. Cancellation borrows
+ *  that shape rather than adding a third (see runSpawnSession). */
 export type SpawnOutcome =
 	| { kind: "spawn-failed"; error: string }
 	| { kind: "started"; agent: SpawnSessionAgent; startedAt: number };
+
+/** What a spawn cancelled before it started reports. `SpawnOutcome` has no kind
+ *  for it on purpose: the tool call that asked was aborted, and pi drops the
+ *  result of an aborted call, so nothing ever reads this string as a result.
+ *  It is the error, not the classification, that matters — the caller must not
+ *  confuse "cancelled" with "the child failed to accept the task". */
+export const CANCELED_BEFORE_START = "cancelled before start";
 
 /** Intent-level callbacks. All optional; mechanisms live in the caller. */
 interface SpawnSessionHooks {
@@ -73,9 +81,24 @@ export async function runSpawnSession(
 	const onAbort = () => {
 		if (agent.status === "queued" || agent.status === "running") void agent.stop();
 	};
-	if (signal?.aborted) onAbort();
-	else signal?.addEventListener("abort", onAbort, { once: true });
 	const detach = () => signal?.removeEventListener("abort", onAbort);
+
+	// Cancelled before admission: no child, ever. The state machine has already
+	// said "stopped" (the tool layer cancels a waiting spawn by dequeuing it),
+	// and a child process created after that would contradict it — a running
+	// process behind a terminal status, which nothing would ever stop.
+	//
+	// It reports through the spawn-failed shape deliberately: the tool call that
+	// asked was aborted, and pi discards an aborted call's result, so there is no
+	// reader to distinguish "cancelled" from "failed to start" — a new kind would
+	// only tax the tool layer and the model's copy for a distinction nobody sees.
+	if (signal?.aborted) {
+		// Same guard as the listener: a terminal agent is already where the
+		// cancel wants it, and stopping a completed child would bill and kill it.
+		if (agent.status === "queued" || agent.status === "running") await agent.stop().catch(() => {});
+		return { kind: "spawn-failed", error: CANCELED_BEFORE_START };
+	}
+	signal?.addEventListener("abort", onAbort, { once: true });
 
 	try {
 		hooks.onStarting?.();

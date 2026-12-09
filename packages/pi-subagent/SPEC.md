@@ -116,7 +116,7 @@ session: /path/...jsonl
 
 - 通知是 pi 的 steer：pi 在**父进程下一个循环边界**（当前这一步工具调用跑完）才把它交给模型，不是子代理结束的那一刻。中间这段时间报告已存在（widget 行随 agent 结束已经移除）但谁都没读到——UI 必须说出来，否则「行消失」与「卡片出现」看起来像同一件事发生了两次
 - 形态取 pi 自己的排队消息块（`Steering:` / `Follow-up:`：aboveEditor、dim、单行截断）：一个未送达报告一行，按完成顺序堆叠。**不带** pi 那行 `↳ … to edit all queued messages`——那行暗示可以捞回编辑器改，而子代理报告不可编辑
-- `(queued)` 是这份报告的状态，冒号后是它的头一行（多行只取首行非空行）；异常结局带上结局词，与卡片尾部同一套词汇，`queued` 取 pi 的队列词汇
+- `(queued)` 是这份报告的状态，冒号后是它的头一行（多行只取首行非空行）；异常结局带上结局词，与卡片尾部同一套词汇，`queued` 取 pi 的队列词汇。**与配额的 `queued` 是两个东西**：这里说的是「报告还没被 pi 交给模型」，配额那边说的是「子代理还没拿到名额」——同一个词，两个状态机，别拿一个去解释另一个
 - 生命周期：交给 pi 的那一刻出现，**卡片真正落进转录的那一刻消失**（pi 的 `message_end` 事件就是卡片出现）；会话被中途杀掉不专门兜底——widget 随会话一起走
 - 独立 widget key（`pi-subagent-pending`），不参与 Agents 的 `done n/total` 计数：同一件事不报两遍
 
@@ -157,7 +157,7 @@ widget.ts          — Agents 状态 widget
 name-gen.ts        — 短人名代理 id（测试）
 session-identity.ts— 身份跟着会话文件（`<sessionPath>.agent.json` sidecar + 原子占位）
 spawn-session.ts   — spawn 生命周期（单一非阻塞路径）+ 子树 drain 规则（表测试）
-nested-fold.ts     — 前景卡子树 telemetry 计数
+quota.ts           — 子代理数量配额：环境旋钮 + 一个 FIFO（spawn / wake 两类队列项）+ 启动预留
 views.ts           — 三张工具卡 view（单一来源）
 card.ts            — 通知卡包装（通过 pi-ui）
 preview.ts         — dev-only storybook（随包发布但无运行时影响）
@@ -394,6 +394,78 @@ pi 的自动重试在**退避之前**发 `auto_retry_start`：`_prepareRetry` �
 - **不进卡片正文**：卡片正文是会话活动的持久流（可回放、决定卡高），重试是瞬时状态；塞进去得连带改 `RenderEvent` 和渲染器，而它对「这一轮干了什么」没有信息量。状态归 widget，事实归卡片。
 - **已知行为（不属于本 PR 修复范围）**：流式失败前已吐出的部分正文不会被丢弃——重试成功后新正文按 `text_delta` 折叠规则（`agent-process.ts` 里「上一事件是 text 就追加」）与它**粘成一条**。以前重试看不见，现在因为重试可见而可见。
 
+### 子代理数量配额（2026-12）
+
+要求很直接：**同一个主 agent 派生出去的子代理，同时活着的最多 N 个，满了就排队**。插件的 registry 里本来就装着这个会话的每一个子代理，所以「现在有几个」是一次计数，不是一份需要跨进程对齐的状态——这一版**不再有任何跨进程文件、pid、租约、TOCTOU**（那是上一版请求名额的做法，已被否掉）。
+
+- **旋钮**：`PI_SUBAGENT_MAX_AGENTS`，正整数 ≥1 生效；未设 / 空 / `0` / 非法值 → **不限**（与加开关前完全一致）。进程启动时读一次（环境变量运行中不会变）。范围是**这一个会话进程**：同一个 agent dir 下另开一个 pi 实例，各算各的。
+- **计的是谁**：`AgentRegistry.admitted()` 数 `status === "running"` 的代理——首轮进行中的、持久代理被唤醒正在跑那一轮的。**不占名额**的三种：`queued` 的 spawn（还没准入，没有子进程）、`status === "completed"` 的持久代理（进程驻留但零 token、不发请求；widget 上显示为 `idle`——`idle` 只是 widget 的词汇，registry 里没有这个状态）、终态（`failed` / `stopped`）。
+- **语义**：每个运行中的子代理同一时刻最多一个模型请求（pi 的 agent loop 串行），所以这个上限也把这一层派生的**在飞请求**限制在 N（+ 主会话自己那一轮）。
+
+**满了怎么办**：`agent_spawn` **永远不阻塞**（SPEC 硬约定），于是排队发生在插件内部：
+
+1. 仍在工具调用里构造 `AgentProcess`（复用同一段构造代码），但传 `deferClient: true` —— **没有子进程**（进程由 client 的构造函数拉起，而 client 要到准入才建）。所以排队不花进程、不花 token。
+2. 登记进**一个 FIFO**（`quota.ts` 的 `SpawnQueue`，放在 `SubagentState.queue` 上），同时 `registry.register(agent, "queued", ahead)`：它可被 `agent_stop` / `agent_send` 寻址，widget 上也有一行，但**不入 liveTree**（「谁活着」的权威，排队中的代理不算活着，也不该拖住祖先的 drain）。
+3. 工具**立即返回** L3 事实（`copy.ts`）：`Queued @max (2 ahead). It starts when a sub-agent finishes.`
+4. 名额空出时启动队首：`spawnAndSend` + 完整接线（widget row、registry、identity sidecar、tree.add、完成链）。接线本身是 `startSpawn()`（index.ts，onStarted 调的就是它），启动入口抽成闭包 **`launch()`**，工具路径（有位子就直接调）与队列路径（`settleAndPump` 后调）共用，不复制。
+
+**队列项有两种，共用一个 FIFO 和一个名额池**（因为它们花的是同一种资源：一个运行中的子代理）：
+
+| kind | 内容 | 排队时 | 启动时 |
+|---|---|---|---|
+| `spawn` | 已构造未启动的 `AgentProcess` + `launch()` | 无进程，`status` 保持 `queued` | `launch()` → 准入接线 |
+| `wake` | 一个 idle 持久代理 + 待投递的消息 | 代理**保持 idle**（不占名额），消息挂着 | `registry.deliver` → 该代理转 running |
+
+- **唤醒也要过配额**：`agent_send` 的目标是 idle 的持久代理时，投递就等于让它跑一轮，所以先取名额；没名额就入队，代理**保持 idle**，工具结果改成 `Queued the message to @max (0 ahead). It is delivered when a sub-agent finishes.`。目标是 **running** 的代理时不做准入（它已经占着名额，pi 自己会把消息 steer 进当前轮）。
+- **排队中被 `agent_stop`**：
+  - `spawn` 项 → 从队列移除，`AgentProcess.stop()` 走「从未启动」分支（直接置 stopped/done，**不碰 client**，因为压根没有），registry 摘行，结果照旧 `Stopped agent @max.`（没有任何通知：主动停止本来就不通知）。
+  - `wake` 项 → 只取消这次投递，消息丢弃，**代理保持 idle**（用户取消的是一条消息，不是这个代理），结果 `Cancelled the queued message to @max; the agent stays idle.`
+- **排队中 `agent_send`**（目标是 queued 的 spawn）→ 明确报错 `@max is queued and has not started yet.`：它没有子进程，没有通道，静默丢弃才是更糟的答案。
+- **`timeoutMs` 从准入开始计**：`AgentProcess.startedAt` 在 `spawnAndSend` 里重置，`waitForCompletion` 的截止时刻是 `startedAt + timeoutMs`。排队时间不吃超时预算，widget 行的计时也只从准入算（`StatusWidget.start(id, startedAt)` 重置计时起点）。
+
+**这个队列的四条不变量**（改这块之前逐条对照；前三轮 review 漏掉的那个 bug 就是 I-c 的违反）：
+
+| # | 不变量 | 破坏它会发生什么 |
+|---|---|---|
+| I-a | 名额不被超发 | 上界名存实亡；`claim` 的同步预留 + `settle` 的 epoch 绑定就是为了它 |
+| I-b | 名额不泄漏 | 队列永远不动；每条 `claim` 必须恰好配一次 `settle`（含同步抛出） |
+| I-c | **有进程必有 registry 条目，有条目必有进程** | 状态机说 `stopped` 而子进程在跑，或 registry 里留一个永不被移除的幽灵（`agent_stop` 落在启动窗口、`spawnAndSend` 无视已终止都在这一类） |
+| I-d | **已取消的调用不产生副作用** | 用户按 Esc 之后任务还在跑；排队中的 `AbortSignal` 必须在**离队时就生效**，而不是等 `runSpawnSession` 才发现 |
+
+I-c/I-d 靠三层守：队列项离队即取消（`onLeave` 摘监听、`signal.aborted` 不入队）、出队启动前复检状态、`spawnAndSend` 在创建 client 之前拒绝已终止的 agent。
+
+**什么时候 pump**：名额只可能在这几刻变化，所以 pump 只挂在这些地方，不靠定时器轮询：
+
+| 触发 | 位置 |
+|---|---|
+| 子代理结束（completed / failed / 被停止） | `AgentRegistry.complete` → `remove` |
+| 持久代理转 idle（一轮跑完，释放名额） | `AgentRegistry.markIdle` / `complete` 的 persistent 分支 |
+| `agent_stop` | 同一个 `remove` |
+| `session_shutdown` | **清空队列**，不 pump（见下） |
+| reload 收养后 | `session_start(reason="reload")` 重放 deferred 之后 |
+
+这些释放路径**收敛到 registry 的一个缝**：`AgentRegistryDeps.onSlotFree`。registry 是唯一知道「某个 run 不再占着池子」的地方，所以由它上报，而不是每个调用方各记一次。`pumpQueue()` 是幂等的：没位子就什么都不做。
+
+**队列的归属**：
+
+- **reload**：队列在共享 state 上，而且**队列项背后没有子进程**，所以没有东西需要交接——旧实例解绑、继任实例收养后 `pumpQueue()` 照常启动。排队中的代理持有的回调本来就是读 `shared()` 的模块闭包。
+- **quit / 会话切换（new / resume / fork）**：清空队列（未启动的代理随会话消失）。这些代理已在 registry 里（`queued`），随 `registry.shutdown()` 一起摘掉。**清空同时作废在飞的预留**：`clear()` 把队列的 epoch 加一，`claim()` 返回的令牌绑定那个 epoch，旧会话的 launch 事后 settle 时对不上号就不做任何事——否则它会减掉**下一个会话**的预留（cap=1 时同时起两个，已复现）。
+- **无人收养的兜底**（旧实例留的 120s 定时器）：同样清空队列，不用旧代码去启动它。
+
+**显示**（`queued` 是 `pi-ui` `WidgetStatus` 的一个状态，见 pi-ui SPEC）：
+
+- 行：`⧗ @max — deep scan (queued)` + 活动行 `queued (2 ahead)`。无 spinner（它没在工作）、图标与 meta 走 `muted`（标题色与其它行一致，行不是整体变暗）、**不算终态**（`done n/total` 不把它记成完成/失败），标题 meta 另计一段 `n queued`。
+- 位置在**每次 pump 之后整体刷新**（`refreshQueueNotes()`：一个队列项的前面有几个，就写几个），不是每处手写减一。
+- **不写上行遥测**：一个还没启动的代理没有任何状态可上报，所以嵌套场景里根 widget 看不到孙代理的排队（只有它自己那一层的插件进程知道）。
+
+**代价（刻意换来的，不是遗漏）**：
+
+1. **粒度是「活着的代理」，不是「在飞的请求」**：一个子代理在跑工具的那几秒仍然占着名额（它下一轮还要请求），而上一版的请求名额恰好是反过来的。换来的是判据极其简单：一次计数、一次比较，没有请求生命周期要跟踪。
+2. **`agent_spawn` 可能返回 queued**：这是模型侧的新事实（工具结果明说它会自己开始），不是阻塞。副作用是「spawn 完成」不再等于「子代理已经在跑」，父代理的后续判断按结果文字走。
+3. **嵌套时每层各算各的**：深度 ≥2 的中间层有自己的 registry 和自己的名额池（同一个 `PI_SUBAGENT_MAX_AGENTS` 值）。所以整棵树的上界不是 N × 层数而是**每层一个独立的 N**：深度 D 时最坏情况是每层都满，≈ ΣN^i（N=3、D=2 → 3 + 9 = 12，不是 6）。默认深度 1 时只有一个池，上界就是 N。
+   - 已知边界：**排队中的子代理不参与祖先的 drain 判定**（它没有进程、也没有上行遥测，只有它自己那一层的插件知道它存在）。所以深度 ≥2 时，一个上层代理可能在它排队的孙代理启动前就结束，结局有两种：孙代理**从未启动**（还在 FIFO 里，随中间层进程消失），或者 pump 抢在中间层进程退出前把它启动了，随即被一起杀掉——两种对模型都是**静默消失**（没有任何通知，因为没东西可报）。默认深度 1 不涉及这条。
+4. **计数是一个观测值，所以方向是保守的**：`status` 由 `AgentProcess` 自己翻（回合结束先变 `completed`，随后才 `remove`），所以一个已经结束的 run 可能在几毫秒内仍被计数——队列因此可能多等一拍，不会超额启动。同一个 assistant 消息里并发的多个 `agent_spawn` 由 `claim()` 预留挡住（「数到有空位」与「注册为 running」之间那段窗口），不留这个洞。
+
 ### 恢复既有会话（2026-10-19）
 
 `agent_spawn(resume: "<session path>", prompt, label)`：子进程用 `--session <path>` 启动（不再是 `--session-dir`），pi 加载那段历史，本次 prompt 在其上继续。
@@ -464,7 +536,7 @@ pi 退出会带走所有子 agent（stdin EOF 级联），但模型不知道：�
 - **schedule / 定时任务**。
 - **worktree 隔离**。
 - **fleet view / conversation viewer**：不渲染子对话流；attach 走 pi 原生 `--session <path>`。
-- **并发上限 / 排队**：多后台 = 多进程，LLM/用户自负其责。
+- **配额 / 排队**：只提供「这个会话里活着的子代理数量」这一个维度（见「子代理数量配额」）；不做按 provider / model 的配额、优先级队列或公平调度，也不跨进程共享名额。
 - **结果查询工具**：通知一次投递，不做轮询/查询原语。
 - **Windows 支持**：依赖 POSIX 进程与管道语义。
 - **会话删除**：子会话永不删除，供复盘。

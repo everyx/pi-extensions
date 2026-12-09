@@ -37,6 +37,13 @@ export type SubagentDetails = {
 	thinking?: string;
 	/** Spawn failure reason — rendered as `start failed: <reason>` on the status line. */
 	error?: string;
+	/** The quota made this spawn wait: the card says `queued` instead of
+	 *  `started`, because nothing was started yet. */
+	queued?: boolean;
+	/** A queued message was cancelled: the card says `cancelled`, not `stopped`
+	 *  — the agent itself is untouched (agent_stop of a waiting wake only drops
+	 *  the message). */
+	canceled?: boolean;
 	sessionPath?: string;
 	startedAt?: number;
 	endedAt?: number;

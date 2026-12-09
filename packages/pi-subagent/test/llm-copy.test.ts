@@ -22,12 +22,14 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { TOOL_COPY } from "../copy.js";
+import { QUEUE_COPY, TOOL_COPY } from "../copy.js";
 
 /** Total characters of description + snippet + guidelines + parameter
- *  descriptions. Measured, not aspirational: 2,209 when the layering was
- *  introduced (down from 3,256 unstructured). */
-const CHAR_BUDGET = 2_300;
+ *  descriptions, plus the queue's L3 lines. Measured, not aspirational: 2,433
+ *  with the quota queue (2,180 of tool copy + 253 of queue facts — the four
+ *  facts are on the model's bill too, once per queued call instead of once
+ *  per request). */
+const CHAR_BUDGET = 2_460;
 
 /** Guidelines survive only if the model would still get them wrong after
  *  seeing the snippet, the description and one real result. */
@@ -40,6 +42,13 @@ const copyChars = (tool: (typeof entries)[number][1]): number =>
 	tool.snippet.length +
 	tool.guidelines.join("").length +
 	Object.values(tool.paramDescriptions).join("").length;
+
+/** The queued results are L3 facts: paid once per queued call, not every
+ *  request — but they are copy this module owns, so they sit in the same bill
+ *  and a new sentence has to show up as a new number. */
+const queueChars = Object.values(QUEUE_COPY).reduce((sum, line) => sum + line.length, 0);
+
+const totalChars = (): number => entries.reduce((sum, [, tool]) => sum + copyChars(tool), 0) + queueChars;
 
 describe("LLM copy — shape", () => {
 	it("every tool has a snippet: without one it is missing from the tool list", () => {
@@ -71,11 +80,16 @@ describe("LLM copy — shape", () => {
 
 describe("LLM copy — budget", () => {
 	it(`total stays under ${CHAR_BUDGET} characters`, () => {
-		const total = entries.reduce((sum, [, tool]) => sum + copyChars(tool), 0);
+		const total = totalChars();
 		assert.ok(
 			total <= CHAR_BUDGET,
 			`LLM copy is ${total} chars, budget ${CHAR_BUDGET}. Cutting is the default; if the growth is right, raise the budget in this commit.`,
 		);
+	});
+
+	it("a queued line says what ends the wait (nobody should re-spawn or poll it)", () => {
+		assert.match(QUEUE_COPY.spawn, /starts when/);
+		assert.match(QUEUE_COPY.wake, /delivered when/);
 	});
 
 	it(`guidelines stay under ${GUIDELINE_BUDGET} (one out, one in)`, () => {

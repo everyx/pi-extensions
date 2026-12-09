@@ -43,6 +43,9 @@ class FakeClient {
 	entriesFail = false;
 	/** Held get_entries responses: the test decides when the read comes back. */
 	entriesGate: Promise<void> | null = null;
+	/** Held get_state responses: the spawn's second round-trip, after the prompt
+	 *  was accepted — the window a stop() can land in. */
+	stateGate: Promise<void> | null = null;
 	/** Per command, the timeout the caller asked for (undefined = client default). */
 	timeouts: Array<{ type: string; timeoutMs: number | undefined }> = [];
 	/** Everything the agent did to the child, in order — commands and the
@@ -79,6 +82,7 @@ class FakeClient {
 					? { type: "response", command: "prompt", success: true }
 					: { type: "response", command: "prompt", success: false, error: "preflight failed" };
 			case "get_state":
+				if (this.stateGate) await this.stateGate;
 				return {
 					type: "response",
 					command: "get_state",
@@ -151,6 +155,10 @@ class FakeClient {
 			toolCall?: { id?: unknown; name?: unknown; arguments?: unknown };
 		};
 		messages?: Array<{ role?: string; stopReason?: string; errorMessage?: unknown; content?: unknown[] }>;
+		/** extension_ui_request setStatus payload (in-tree telemetry keys). */
+		method?: string;
+		statusKey?: string;
+		statusText?: string;
 		message?: {
 			content?: Array<{
 				type?: string;
@@ -187,18 +195,24 @@ class FakeClient {
 	}
 }
 
-function makeAgent(options: Partial<AgentProcessOptions> & { cwd: string }): { agent: AgentProcess; fake: FakeClient } {
+function makeAgent(
+	options: Partial<AgentProcessOptions> & { cwd: string },
+	deps: { now?: () => number } = {},
+): { agent: AgentProcess; fake: FakeClient; clientBuilds: () => number } {
 	let fake!: FakeClient;
+	let builds = 0;
 	const agent = new AgentProcess(
 		{ ...options, agentId: options.agentId ?? "a1", label: options.label ?? "test agent" },
 		{
 			createClient: (opts: RpcClientOptions) => {
+				builds++;
 				fake = new FakeClient(opts);
 				return fake as never;
 			},
+			now: deps.now,
 		},
 	);
-	return { agent, fake };
+	return { agent, fake, clientBuilds: () => builds };
 }
 
 describe("AgentProcess — spawnAndSend", () => {
@@ -253,6 +267,52 @@ describe("AgentProcess — spawnAndSend", () => {
 	it("omits --thinking when no level is given (inherit main session)", () => {
 		const { fake } = makeAgent({ cwd: "/tmp", model: "google/gemini-x", label: "explore" });
 		assert.deepEqual(fake.args, ["--model", "google/gemini-x", "--name", "explore"]);
+	});
+
+	it("a stopped agent refuses to spawn: no child, no half-started state", async () => {
+		// The queued-spawn cancel path: stop() takes the never-admitted branch
+		// (status stopped, done), and a later admission must not create the child
+		// anyway — a running process behind a terminal status is a process
+		// nothing would ever stop.
+		const { agent, clientBuilds } = makeAgent({ cwd: "/tmp", deferClient: true });
+		await agent.stop();
+		assert.equal(agent.status, "stopped");
+
+		assert.deepEqual(await agent.spawnAndSend("do it"), {
+			ok: false,
+			error: "agent was stopped before it started",
+		});
+		assert.equal(clientBuilds(), 0, "no child process was created");
+		assert.equal(agent.status, "stopped", "and nothing resurrected it");
+		// Not started also means not billable: there is no session behind it.
+		await agent.accountUsage();
+		assert.equal(clientBuilds(), 0);
+	});
+
+	it("a stop landing mid round trip wins over the late 'running'", async () => {
+		// The prompt was accepted, get_state is still in flight — and the user
+		// stops the agent now. The tail of spawnAndSend must not resurrect it:
+		// the turn it would report never ran, and a persistent agent would go
+		// idle (and keep a row) instead of ending.
+		let release!: () => void;
+		const gate = new Promise<void>((r) => {
+			release = r;
+		});
+		const idle: string[] = [];
+		const { agent, fake } = makeAgent({ cwd: "/tmp", persistent: true, onIdle: (outcome) => idle.push(outcome) });
+		fake.stateGate = gate;
+		const spawning = agent.spawnAndSend("do it");
+		await new Promise((r) => setTimeout(r, 0)); // the prompt ack is through, get_state waits
+		await agent.stop();
+		release();
+
+		assert.deepEqual(await spawning, { ok: true }, "the prompt did reach the child");
+		assert.equal(agent.status, "stopped");
+		assert.equal(agent.stoppedByControl, true);
+		fake.emitSettled();
+		assert.deepEqual(idle, [], "a stopped agent is not an idle resident");
+		assert.equal(agent.status, "stopped", "the late settle does not turn it into a completed turn");
+		assert.equal((await agent.waitForCompletion()).status, "stopped");
 	});
 });
 
@@ -474,7 +534,7 @@ describe("AgentProcess — latest activity", () => {
 	it("shows a retry wait while pi is backing off, and drops it on the next real activity", () => {
 		// pi emits auto_retry_start BEFORE the sleep, so this is the only signal
 		// that says "waiting" rather than "stuck".
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		fake.emitEvent({
@@ -499,7 +559,7 @@ describe("AgentProcess — latest activity", () => {
 	});
 
 	it("fires onActivityChange for thinking and tool transitions", async () => {
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		fake.emitEvent({
@@ -522,7 +582,7 @@ describe("AgentProcess — latest activity", () => {
 	});
 
 	it("records every tool call and collapses consecutive thinking", async () => {
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		// Two thinking_delta deltas → one thinking marker (dedup).
@@ -1255,5 +1315,59 @@ describe("AgentProcess — usage accounting", () => {
 		} finally {
 			clearState();
 		}
+	});
+});
+
+describe("AgentProcess — a queued agent has no child yet", () => {
+	it("builds no client at construction, and nothing touches one before admission", async () => {
+		const { agent, clientBuilds } = makeAgent({ cwd: "/tmp", deferClient: true });
+		assert.equal(clientBuilds(), 0, "a waiting spawn must not cost a pi process");
+
+		// agent_stop on a queued spawn: terminal, and not a client call in sight.
+		await agent.stop();
+		assert.equal(agent.status, "stopped");
+		assert.equal(agent.stoppedByControl, true);
+		assert.equal(clientBuilds(), 0, "stop() does not conjure a client to signal");
+
+		const other = makeAgent({ cwd: "/tmp", deferClient: true });
+		assert.equal(await other.agent.sendMessage("hi"), false, "there is no child to steer yet");
+		assert.equal(other.clientBuilds(), 0);
+		await other.agent.accountUsage(); // nothing ran, nothing to bill
+		assert.equal(other.clientBuilds(), 0);
+	});
+
+	it("builds the client on admission", async () => {
+		const { agent, clientBuilds } = makeAgent({ cwd: "/tmp", deferClient: true });
+		await agent.spawnAndSend("do it");
+		assert.equal(clientBuilds(), 1, "admission is the moment the child exists");
+	});
+
+	it("starts its clock at admission, not at construction", async () => {
+		const clock = { t: 1_000 };
+		const { agent } = makeAgent({ cwd: "/tmp", deferClient: true }, { now: () => clock.t });
+		// It sits in the queue for a while...
+		clock.t = 61_000;
+		await agent.spawnAndSend("do it");
+		// ...and the budget starts when it runs, not when it was built.
+		assert.equal(agent.startedAt, 61_000);
+	});
+
+	it("measures the timeoutMs deadline from admission, so queue time does not eat it", async () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp", timeoutMs: 200, abortSettleGraceMs: 50 });
+		await agent.spawnAndSend("do it");
+		// Admission happened a while back (the queue): the budget is spent, even
+		// though waitForCompletion is called now.
+		agent.startedAt = Date.now() - 1_000;
+
+		const completionPromise = agent.waitForCompletion();
+		// A settle that would arrive well inside a 200ms window measured from the
+		// CALL. Measuring from admission, the deadline is already gone, so the wait
+		// escalates to abort and stops the run.
+		await new Promise((r) => setTimeout(r, 30));
+		fake.emitSettled();
+
+		const completion = await completionPromise;
+		assert.equal(completion.status, "stopped", "the deadline ran from admission");
+		assert.ok(fake.commands.some((c) => c.type === "abort"));
 	});
 });

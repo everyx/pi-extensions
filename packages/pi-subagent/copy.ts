@@ -96,3 +96,41 @@ export const TOOL_COPY = {
 } as const satisfies Record<string, ToolCopy>;
 
 export type ToolName = keyof typeof TOOL_COPY;
+
+/**
+ * L3 — what the quota queue says back (SPEC: 子代理数量配额). These are the
+ * facts a waiting call leaves with the model: which agent, how far back it is,
+ * and that it starts on its own — the last part is what stops a model from
+ * re-spawning (or polling) something that is already waiting. The label is not
+ * one of them: the model just wrote it in its own `label` argument.
+ *
+ * Templates, not help text: `{id}` and `{ahead}` are filled by the formatters
+ * below, and the budget test measures these exact strings so an id's length
+ * never moves the number.
+ */
+export const QUEUE_COPY = {
+	spawn: "Queued @{id} ({ahead} ahead). It starts when a sub-agent finishes.",
+	wake: "Queued the message to @{id} ({ahead} ahead). It is delivered when a sub-agent finishes.",
+	canceled: "Cancelled the queued message to @{id}; the agent stays idle.",
+	notStarted: "@{id} is queued and has not started yet.",
+} as const;
+
+function fill(template: string, values: Record<string, string | number>): string {
+	return template.replace(/\{(id|ahead)\}/g, (_match, key: string) => String(values[key] ?? ""));
+}
+
+export function queuedSpawnResult(id: string, ahead: number): string {
+	return fill(QUEUE_COPY.spawn, { id, ahead });
+}
+
+export function queuedWakeResult(id: string, ahead: number): string {
+	return fill(QUEUE_COPY.wake, { id, ahead });
+}
+
+export function canceledWakeResult(id: string): string {
+	return fill(QUEUE_COPY.canceled, { id });
+}
+
+export function notStartedError(id: string): string {
+	return fill(QUEUE_COPY.notStarted, { id });
+}
