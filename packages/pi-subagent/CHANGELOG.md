@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.11.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.10.0...pi-subagent-v1.11.0) (2026-12-09)
+
+
+### Features
+
+* **pi-subagent:** queue sub-agents behind a per-session cap ([b0d4af9](https://github.com/everyx/pi-extensions/commit/b0d4af9eadaeae82171a2fb7cccddce44992ef57))
+* **pi-subagent:** show pi's retry backoff on the agent row ([d8f67d4](https://github.com/everyx/pi-extensions/commit/d8f67d48ab33c7d68c4880861463b20bf714642a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.5.0
+
 ## [1.10.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.9.0...pi-subagent-v1.10.0) (2026-12-04)
 
 
