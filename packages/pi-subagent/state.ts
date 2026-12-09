@@ -27,6 +27,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { LiveTree } from "./live-tree.js";
 import type { PendingReports } from "./pending.js";
+import type { SpawnQueue } from "./quota.js";
 import type { AgentRegistry } from "./registry.js";
 import type { TreeTelemetry } from "./tree-display.js";
 import { resetUsageSwitch } from "./usage-accounting.js";
@@ -40,6 +41,11 @@ export interface SubagentState {
 	pi: ExtensionAPI | null;
 	/** Running agents and their completion policy. */
 	registry: AgentRegistry;
+	/** Sub-agents waiting for a quota slot — spawns and pending wakes, one FIFO
+	 *  (quota.ts). On the shared state because it must survive `/reload`: no
+	 *  child exists behind a queued entry, so there is nothing to detach, and
+	 *  the successor pumps it on adoption. A session switch clears it. */
+	queue: SpawnQueue;
 	/** Who is alive under whom — the drain rule's source of truth. */
 	liveTree: LiveTree;
 	/** This process's upward telemetry (nested spawns). On the shared state

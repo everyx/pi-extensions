@@ -58,6 +58,8 @@ export const spawnView = createToolView<Record<string, unknown>, SubagentDetails
 	},
 	tail: (ctx) => {
 		if (ctx.status === "error") return "start failed";
+		// The quota queue: nothing started, the call handed back a place in line.
+		if (ctx.result?.data?.queued) return "queued";
 		// Read from the arguments, not from `details`: a flag copied into every
 		// result is one more thing a path can forget to set.
 		const resumed = Boolean((ctx.args as { resume?: unknown } | undefined)?.resume);
@@ -123,6 +125,9 @@ export const stopView = createToolView<Record<string, unknown>, Record<string, u
 	tail: (ctx) => {
 		if (ctx.status === "error") return "stop failed";
 		if (ctx.status === "processing") return "stopping\u2026";
+		// A queued wake: the message was cancelled, the agent itself is still
+		// there (idle) — "stopped" would say the opposite of the result text.
+		if ((ctx.result?.data as { canceled?: unknown } | undefined)?.canceled) return "cancelled";
 		return "stopped";
 	},
 });
@@ -133,6 +138,8 @@ export const sendView = createToolView<Record<string, unknown>, Record<string, u
 	tail: (ctx) => {
 		if (ctx.status === "error") return "failed";
 		if (ctx.status === "processing") return "sending\u2026";
+		// The quota queue: the message is in the FIFO, not in the child.
+		if ((ctx.result?.data as { queued?: unknown } | undefined)?.queued) return "queued";
 		return "delivered";
 	},
 	// The message body shows on the card (head preview: first 10 rows, write-like).

@@ -6,10 +6,16 @@
  * time; background: several).
  *
  * Lifecycle:
- *   spawnAndSend(prompt) → running
+ *   constructed (queued) → spawnAndSend(prompt) → running
  *   [ optional: steer(msg) / abort() while running ]
  *   waitForCompletion()  → terminal (completed / failed / stopped)
  *   stop()               → graceful stdin EOF, SIGTERM fallback
+ *
+ * A constructed instance may wait for a quota slot before it is admitted
+ * (`deferClient`): then it has no child process at all — the client, which
+ * spawns the child, is built by spawnAndSend — and stop()/sendMessage() must
+ * not touch one. `startedAt` is the admission time, so the wait costs neither
+ * process nor timeout budget (SPEC: 子代理数量配额).
  *
  * Token limits: none. A timeoutMs (if set) triggers a hard abort → graceful
  *   settle within the grace window → hard-stop if it never settles. Otherwise
@@ -21,6 +27,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentTreeEvent } from "./event-interpret.js";
 import { type AgentActivity, interpretEvent } from "./event-interpret.js";
 import type { AgentMessage, RpcCommand, RpcEvent } from "./protocol.js";
+import { parseDigits } from "./quota.js";
 import { RpcClient, type RpcClientOptions } from "./rpc-client.js";
 import { readState } from "./state.js";
 import type { RenderEvent } from "./types.js";
@@ -112,16 +119,11 @@ export type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopp
 /** A depth from the environment: the fallback when unset, blank, or
  *  malformed — never NaN (a NaN cap would silently grant or deny delegation
  *  for a whole session), and never 0 for an empty string (`Number("")` is 0,
- *  which would quietly lock delegation out).
- *
- *  Decimal only: `Number` would also read `0x10` as 16 and `1e2` as 100, and a
- *  configuration value that means something other than what it looks like is
- *  worse than one that is rejected. */
+ *  which would quietly lock delegation out). Digits-only parsing is shared with
+ *  the quota knob (quota.ts); the default and the "0 is legal" floor are this
+ *  reader's own. */
 export function readDepth(raw: string | undefined, fallback = 0): number {
-	const text = raw?.trim();
-	if (!text || !/^\d+$/.test(text)) return fallback;
-	const n = Number(text);
-	return Number.isSafeInteger(n) ? n : fallback;
+	return parseDigits(raw) ?? fallback;
 }
 
 /** Whether a session at `depth` may delegate at all. A child at the cap gets
@@ -184,7 +186,7 @@ export interface AgentProcessOptions {
 	/** Streamed assistant text deltas (rpc message_update/text_delta) — for live tool-card output. */
 	onDelta?: (delta: string) => void;
 	/** Thinking/tool activity transitions (no text delta involved) — for live tool-card rows. */
-	onActivityChange?: (activity: AgentActivity) => void;
+	onActivityChange?: (activity: AgentActivity | undefined) => void;
 	/** In-tree message received from this child (extension_ui_request under the reserved key). */
 	onMessage?: (message: AgentMessage) => void;
 	/** Tree telemetry from this child's own spawns (extension_ui_request, tree key) — forward or apply. */
@@ -193,6 +195,10 @@ export interface AgentProcessOptions {
 	onIdle?: (outcome: "completed" | "failed") => void;
 	/** Resident after completion (idle, zero token) — explicit opt-in, default off. */
 	persistent?: boolean;
+	/** Construct without a child: the client (which spawns it) is built on
+	 *  admission. Set for a spawn the quota made wait — a queued agent has no
+	 *  process and must not have one (SPEC: 子代理数量配额). */
+	deferClient?: boolean;
 	/** Extra child environment (identity injection: PI_SUBAGENT_AGENT_ID / PI_SUBAGENT_PARENT). */
 	env?: NodeJS.ProcessEnv;
 }
@@ -200,6 +206,8 @@ export interface AgentProcessOptions {
 interface AgentProcessDeps {
 	/** Test seam: override client creation (defaults to a real RpcClient). */
 	createClient?: (options: RpcClientOptions) => RpcClient;
+	/** Test seam: the clock behind `startedAt` and the deadline (admission time). */
+	now?: () => number;
 }
 
 const DEFAULT_ABORT_SETTLE_GRACE_MS = 30_000;
@@ -324,7 +332,10 @@ export function buildChildArgs(options: {
 export class AgentProcess {
 	readonly agentId: string;
 	readonly label: string;
-	readonly startedAt = Date.now();
+	/** When this run was ADMITTED (spawnAndSend), not when it was built. A
+	 *  queued agent is constructed earlier, and that wait belongs to neither the
+	 *  `timeoutMs` budget nor the row's elapsed time — so the clock starts here. */
+	startedAt: number;
 	readonly model: string | undefined;
 	readonly thinking: string | undefined;
 	/** Resident after completion (idle, zero token) — explicit opt-in. */
@@ -335,7 +346,14 @@ export class AgentProcess {
 	/** True when stop() was called via agent_stop (deliberate user action → no notification). */
 	stoppedByControl = false;
 
-	private readonly client: RpcClient;
+	/** Null until admitted: a queued agent has no child, and everything that
+	 *  talks to one must handle "no client" instead of assuming it. */
+	private client: RpcClient | null;
+	private readonly clientOptions: RpcClientOptions;
+	private readonly createClient: (options: RpcClientOptions) => RpcClient;
+	private readonly now: () => number;
+	/** spawnAndSend has been called: there is (or was) a child to talk to. */
+	private started = false;
 	private readonly timeoutMs: number | undefined;
 	private readonly abortSettleGraceMs: number;
 
@@ -387,7 +405,10 @@ export class AgentProcess {
 
 		const args = buildChildArgs(options);
 
-		const clientOptions: RpcClientOptions = {
+		this.now = deps.now ?? Date.now;
+		this.startedAt = this.now();
+		this.createClient = deps.createClient ?? ((options: RpcClientOptions) => new RpcClient(options));
+		this.clientOptions = {
 			args,
 			cwd: options.cwd,
 			env: options.env,
@@ -399,14 +420,33 @@ export class AgentProcess {
 				this.done = true;
 			},
 		};
-		this.client = deps.createClient ? deps.createClient(clientOptions) : new RpcClient(clientOptions);
+		// A queued spawn is built WITHOUT a child: the process is spawned by the
+		// client's constructor, so constructing it here would mean a resident pi
+		// per waiting agent — the opposite of what the queue is for.
+		this.client = options.deferClient ? null : this.createClient(this.clientOptions);
 	}
 
 	// ── Public API ─────────────────────────────────────────
 
-	/** Spawn + send the prompt; resolves once the prompt preflight succeeded. */
+	/**
+	 * Spawn + send the prompt; resolves once the prompt preflight succeeded.
+	 *
+	 * This call IS the admission: the clock behind `timeoutMs` and the row's
+	 * elapsed time starts here, and a queued agent's client (hence its child
+	 * process) is created here too.
+	 */
 	async spawnAndSend(prompt: string): Promise<{ ok: true } | { ok: false; error: string }> {
-		const response = await this.client.sendCommand({ type: "prompt", message: prompt }).catch((err: Error) => ({
+		// A cancelled queued spawn must not produce a child: the state machine
+		// already said "stopped" (stop() on a never-admitted agent), and creating
+		// the client here would put a running process behind that status.
+		// Checked before `started` / `startedAt` move, so a refusal leaves no
+		// half-started state behind.
+		if (this.done || this.stoppedByControl) return { ok: false, error: "agent was stopped before it started" };
+		this.started = true;
+		this.startedAt = this.now();
+		const client = this.ensureClient();
+
+		const response = await client.sendCommand({ type: "prompt", message: prompt }).catch((err: Error) => ({
 			type: "response" as const,
 			command: "prompt",
 			success: false as const,
@@ -448,13 +488,17 @@ export class AgentProcess {
 			}
 		}
 
-		this.status = "running";
+		// Admission, not construction: a queued agent was built long before it
+		// started, and that wait must not count. A stop that landed during this
+		// round trip wins — overwriting it here would report a completed turn for
+		// an agent the user already stopped (and flip a persistent one to idle).
+		if (!this.stoppedByControl && !this.done) this.status = "running";
 		return { ok: true };
 	}
 
 	/** Hard-interrupt the current turn. */
 	async abort(): Promise<void> {
-		await this.client.sendCommand({ type: "abort" }).catch(() => {});
+		await this.client?.sendCommand({ type: "abort" }).catch(() => {});
 	}
 
 	/**
@@ -463,9 +507,15 @@ export class AgentProcess {
 	 * running child queues it (delivered after the turn). Resolves whether
 	 * the prompt preflight accepted the message. Waking an idle persistent
 	 * agent flips it back to running.
+	 *
+	 * A queued agent has no child yet, so there is nothing to steer: returns
+	 * false rather than pretending the message was taken (the tool layer names
+	 * the reason — a queue is not a silent drop).
 	 */
 	async sendMessage(text: string): Promise<boolean> {
-		const response = await this.client
+		const client = this.client;
+		if (!client) return false;
+		const response = await client
 			.sendCommand({ type: "prompt", message: text, streamingBehavior: "steer" })
 			.catch((err: Error) => ({
 				type: "response" as const,
@@ -520,6 +570,9 @@ export class AgentProcess {
 	 * bill left behind.
 	 */
 	accountUsage(sink?: ExtensionAPI, timeoutMs?: number): Promise<void> {
+		// Nothing ran, nothing to bill: a queued agent has no child and no session,
+		// and the shutdown path bills every tracked agent (queued ones included).
+		if (!this.started) return Promise.resolve();
 		// One gate at the single entry every billing path shares (both terminal
 		// paths, the wake, shutdown, the periodic sweep), so `off` cannot mean
 		// "some paths still write": nothing is read from the child, nothing is
@@ -587,9 +640,12 @@ export class AgentProcess {
 		return !state.ended && state.convGen === this.convGen;
 	}
 
-	/** sendCommand → typed response payload (null on failure/timeout/empty). */
+	/** sendCommand → typed response payload (null on failure/timeout/empty).
+	 *  Never creates the client: there is nothing to ask before admission. */
 	private async sendData<T>(command: RpcCommand, timeoutMs?: number): Promise<T | null> {
-		const response = await this.client.sendCommand(command, timeoutMs).catch(() => null);
+		const client = this.client;
+		if (!client) return null;
+		const response = await client.sendCommand(command, timeoutMs).catch(() => null);
 		if (!response?.success || !response.data) return null;
 		return response.data as T;
 	}
@@ -604,11 +660,18 @@ export class AgentProcess {
 	 * to settle, then hard-stop it.
 	 */
 	async waitForCompletion(): Promise<AgentCompletion> {
+		// The budget starts at ADMISSION, not at this call and not at the
+		// construct: a queued agent may have waited minutes for its slot, and that
+		// wait must not eat the deadline the caller asked for.
 		// No deadline when timeoutMs is omitted — the child runs until it
 		// settles or is stopped (no token limit exists). `deadline` stays
 		// undefined so `remaining` is undefined and awaitSettled waits forever
 		// (its own `timeoutMs !== undefined` guard skips the timer).
-		const deadline = this.timeoutMs === undefined ? undefined : Date.now() + this.timeoutMs;
+		const deadline = this.timeoutMs === undefined ? undefined : this.startedAt + this.timeoutMs;
+		const client = this.client;
+		// Defensive: nothing to wait for before admission (the wiring calls this
+		// right after spawnAndSend, which creates the client).
+		if (!client) return { status: "stopped", output: "", stats: { tokens: 0, toolUses: 0, durationMs: 0 } };
 
 		// Wait for the first settle to resolve, the child to exit (onExit flips
 		// `done`), or the deadline. A deadline with neither is outright stuck:
@@ -629,7 +692,7 @@ export class AgentProcess {
 			this.status = "stopped";
 		} else if (this.agentError) {
 			this.status = "failed";
-		} else if (this.client.exitCode !== null && this.client.exitCode !== 0) {
+		} else if (client.exitCode !== null && client.exitCode !== 0) {
 			this.status = "failed";
 		} else {
 			this.status = "completed";
@@ -644,8 +707,8 @@ export class AgentProcess {
 				hardAborted: this.hardAborted,
 				timeoutMs: this.timeoutMs,
 				agentError: this.agentError ?? undefined,
-				exitCode: this.client.exitCode,
-				stderr: this.client.stderrText,
+				exitCode: client.exitCode,
+				stderr: client.stderrText,
 			}),
 		);
 		const stats = await this.getStats();
@@ -657,7 +720,7 @@ export class AgentProcess {
 			stats: {
 				tokens: stats?.tokens ?? 0,
 				toolUses: stats?.toolUses ?? 0,
-				durationMs: Date.now() - this.startedAt,
+				durationMs: this.now() - this.startedAt,
 			},
 			sessionPath: this.sessionPath,
 			sessionId: this.sessionId,
@@ -670,6 +733,17 @@ export class AgentProcess {
 	 * user-controlled (agent_stop / cancel) — suppresses notifications.
 	 */
 	async stop(): Promise<void> {
+		const client = this.client;
+		if (client === null) {
+			// Never admitted (queued): there is no child to signal, no session to
+			// bill and nothing to release. Leave a terminal state so the queue, the
+			// registry and every finish path agree this agent will not run.
+			this.stoppedByControl = true;
+			this.status = "stopped";
+			this.done = true;
+			this.settle();
+			return;
+		}
 		if (this.done) {
 			// Terminal already — but "done" is not "idle": an agent the drain
 			// rule held kept working after its turn, and this is the last moment
@@ -677,7 +751,7 @@ export class AgentProcess {
 			// on the same bound as the hard stop, because a caller waiting on
 			// `agent_stop` must not inherit an unresponsive child's timeout.
 			await this.accountUsage(undefined, USAGE_STOP_TIMEOUT_MS);
-			this.client.endInput();
+			client.endInput();
 			return;
 		}
 		this.stoppedByControl = true;
@@ -686,16 +760,24 @@ export class AgentProcess {
 
 	/** stdin EOF + SIGTERM fallback; waits for the child to exit. */
 	private async hardStop(): Promise<void> {
+		const client = this.client;
+		if (!client) return; // only reachable from an admitted run (see stop)
 		// Here too, because the timeout escalation reaches the hard stop without
 		// passing through stop(): bill the child while it can still answer — and
 		// on a bound, since a child that does not answer is WHY this path exists.
 		await this.accountUsage(undefined, USAGE_STOP_TIMEOUT_MS);
 		this.status = "stopped";
 		this.done = true;
-		this.client.endInput();
+		client.endInput();
 		this.settle();
-		await Promise.race([this.client.waitForExit(), new Promise((resolve) => setTimeout(resolve, STOP_GRACE_MS))]);
-		if (!this.client.isClosed) this.client.kill("SIGTERM");
+		await Promise.race([client.waitForExit(), new Promise((resolve) => setTimeout(resolve, STOP_GRACE_MS))]);
+		if (!client.isClosed) client.kill("SIGTERM");
+	}
+
+	/** The child, created on admission — the one path that may spawn a process. */
+	private ensureClient(): RpcClient {
+		if (!this.client) this.client = this.createClient(this.clientOptions);
+		return this.client;
 	}
 
 	/** Latest activity excerpt for the widget (undefined until the first message_update). */
@@ -716,7 +798,7 @@ export class AgentProcess {
 	// ── Internal ───────────────────────────────────────────
 
 	private readonly onDelta: ((delta: string) => void) | undefined;
-	private readonly onActivityChange: ((activity: AgentActivity) => void) | undefined;
+	private readonly onActivityChange: ((activity: AgentActivity | undefined) => void) | undefined;
 	private readonly onMessage: ((message: AgentMessage) => void) | undefined;
 	private readonly onTreeEvent: ((event: AgentTreeEvent) => void) | undefined;
 	private readonly onIdle: ((outcome: "completed" | "failed") => void) | undefined;
@@ -841,7 +923,7 @@ export class AgentProcess {
 	private async abortAndWait(): Promise<void> {
 		await this.abort().catch(() => {});
 		const settled = await this.awaitSettled(this.abortSettleGraceMs);
-		if (!settled && !this.done && this.client.exitCode === null) {
+		if (!settled && !this.done && this.client?.exitCode === null) {
 			// Timeout/limit escalation, NOT a user-controlled stop — hard-stop
 			// without flagging stoppedByControl so background notifications still fire.
 			await this.hardStop();

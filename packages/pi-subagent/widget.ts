@@ -19,6 +19,13 @@ import type { AgentProcess } from "./agent-process.js";
 import type { AgentActivity } from "./event-interpret.js";
 import { agentTitle } from "./views.js";
 
+/** The line under a waiting agent's row: how far it is from the slot it is
+ *  waiting for. Short on purpose — the row is tail-truncated, and `(2 ahead)`
+ *  is the half that has to survive on a narrow terminal. */
+export function queuedRows(ahead: number): WidgetRow[] {
+	return [{ style: "thinking", content: `queued (${ahead} ahead)` }];
+}
+
 export class AgentWidget {
 	private readonly widget: StatusWidget;
 
@@ -36,11 +43,12 @@ export class AgentWidget {
 
 	/** Track an agent row. `status` is the row's lifecycle state at
 	 * registration — the caller knows it (background settle = running,
-	 * foreground resident = idle). Never derived from agent.status: at
-	 * resident time the process is already "completed", and a terminal row
-	 * status is removed by the widget's terminal cleanup on the spot.
-	 * No-op when the row is already present. */
-	add(agent: AgentProcess, status: "running" | "idle" = "running"): void {
+	 * foreground resident = idle, waiting for a quota slot = queued). `ahead`
+	 * is the queue position, used only for `queued`. Never derived from
+	 * agent.status: at resident time the process is already "completed", and a
+	 * terminal row status is removed by the widget's terminal cleanup on the
+	 * spot. No-op when the row is already present. */
+	add(agent: AgentProcess, status: "running" | "idle" | "queued" = "running", ahead?: number): void {
 		this.widget.add({
 			id: agent.agentId,
 			title: agentTitle(agent.agentId, agent.label),
@@ -49,7 +57,14 @@ export class AgentWidget {
 			// idle means there is no live output right now — a fragment left over
 			// from before the pause reads as current work, which is the opposite of
 			// what the row is saying. The name row still carries addressability.
-			rows: status === "idle" ? [] : activityToRows(agent.getLatestActivity()),
+			// queued follows the same rule (there is no work yet): its one line is
+			// the queue position, rewritten by setQueueNote as the queue moves.
+			rows:
+				status === "idle"
+					? []
+					: status === "queued"
+						? queuedRows(ahead ?? 0)
+						: activityToRows(agent.getLatestActivity()),
 		});
 	}
 
@@ -87,7 +102,8 @@ export class AgentWidget {
 		this.widget.remove(agentId, result);
 	}
 
-	/** Update one row's status in place (idle ⇄ running for persistent agents). */
+	/** Update one row's status in place (idle ⇄ running ⇄ queued — the last one
+	 *  for a persistent agent whose message is waiting for a quota slot). */
 	setStatus(agentId: string, status: WidgetStatus): void {
 		// Going idle drops the live-output line: it describes work that is not
 		// running any more, so keeping it shows the reader something that is both
@@ -96,6 +112,27 @@ export class AgentWidget {
 		// has produced anything new.
 		if (status === "idle") this.widget.updateRows(agentId, []);
 		this.widget.updateStatus(agentId, status);
+	}
+
+	/**
+	 * A queued row's position changed, or it left the queue: `undefined` clears
+	 * the note. One list feeds every row, so when the head leaves, every entry
+	 * behind it moves up — the caller rewrites them from their positions after
+	 * a pump instead of trying to keep a counter.
+	 */
+	setQueueNote(agentId: string, ahead: number | undefined): void {
+		this.widget.updateRows(agentId, ahead === undefined ? [] : queuedRows(ahead));
+	}
+
+	/**
+	 * A queued spawn was admitted: flip the row to running and restart its clock.
+	 * The wait before the child accepted its task is not the agent's run time —
+	 * and `timeoutMs` does not include it either (agent-process.ts starts that
+	 * clock at admission).
+	 */
+	setRunning(agentId: string, startedAt: number): void {
+		this.widget.updateRows(agentId, []);
+		this.widget.start(agentId, startedAt);
 	}
 
 	/** Update one row's live working output (activity excerpt). */

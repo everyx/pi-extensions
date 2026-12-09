@@ -84,6 +84,28 @@ describe("runSpawnSession — one path, never blocking", () => {
 		assert.ok(agent.calls.includes("stop"));
 	});
 
+	it("an already-aborted signal never spawns: stopped, reported as not started", async () => {
+		// The queued-spawn case from the session's side: the call was cancelled while
+		// the spawn waited, so admission must not become a child process.
+		const controller = new AbortController();
+		controller.abort();
+		const agent = fakeAgent();
+		let started = false;
+		const o = await runSpawnSession(agent, {
+			task: "do",
+			signal: controller.signal,
+			hooks: { onStarted: () => (started = true) },
+		});
+		assert.deepEqual(o, { kind: "spawn-failed", error: "cancelled before start" });
+		assert.ok(agent.calls.includes("stop"), "the never-started agent is taken to stopped");
+		assert.equal(
+			agent.calls.some((c) => c.startsWith("send:")),
+			false,
+			"spawnAndSend was never called: no child is created",
+		);
+		assert.equal(started, false);
+	});
+
 	it("a late abort does not stop an agent that already started", async () => {
 		const controller = new AbortController();
 		const agent = fakeAgent();

@@ -18,12 +18,13 @@ Pi 没有内置 sub-agent。于是重活、并行的活、吃上下文的活，�
 ## 特性
 
 - **安静上下文** — 日志、搜索结果、测试输出留在子窗口里。你拿到最终结果，不是一片杂乱。
-- **真正并行** — 一次起多个 agent，各自完成时投递自己的通知。无队列、无取结果工具。需要等父进程下一步才送达的报告，先以一行 dim `Agent … (queued)` 挂在编辑器上方，直到卡片落地。
+- **真正并行** — 一次起多个 agent，各自完成时投递自己的通知。无取结果工具；不设上限就没有配额队列。需要等父进程下一步才送达的报告，先以一行 `Agent … (queued)` 挂在编辑器上方，直到卡片落地——那个 `(queued)` 说的是 pi 的消息队列，与下面的配额队列是两回事。
 - **全程可控** — `agent_send` 给运行中的 agent 发消息重定向（也能唤醒空闲的），`agent_stop` 终止。子 agent 发往父会话的消息是尽力投递（无确认）。
+- **排队可见** — 设了上限时，排队中的代理在 widget 里显示为 `⧗ label (queued)`，下面一行 `queued (N ahead)`：队列满了是看得见的，不会看起来像卡住；标题里也计入（`1 running · 3 queued`）。
 - **按需常驻** — `agent_spawn(persistent: true)` 后，子 agent 完成后进程驻留 idle（零 token）；之后随时 `agent_send` 唤醒、在同一上下文继续追问，或 `agent_stop` 结束。
 - **Pi 原生** — 渲染、会话、attach 全复用 pi 自己的机制；卡片看起来像内置工具——因为它们就是。
 - **继承或覆盖** — 子 agent 默认继承你的模型与推理强度，也可逐个覆盖。便宜模型做侦察，强模型做实现。
-- **无隐藏限制** — 默认无 token 上限、无超时、无并发上限。需要时用可选 `timeoutMs` 加一道护栏。
+- **无隐藏限制** — 默认无 token 上限、无超时、无子代理数量上限（可用 `PI_SUBAGENT_MAX_AGENTS` 限制同时活着的子代理数，超出的排队等待）。需要时用可选 `timeoutMs` 加一道护栏。
 - **可复盘** — 每个会话持久化、永不删除；任何结果都能 `pi --session <path>` 回看。
 - **可嵌套、有上限** — 子 agent 是完整 pi 实例，但默认不再往下派；要开更深用 `PI_SUBAGENT_MAX_DEPTH`。默认就一层：根派活，子执行；更深的树是刻意的选择。
 - **Token 经济** — 系统侧保持克制：
@@ -40,7 +41,7 @@ pi-subagent 与 [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-suba
 | 设计姿态 | 最小原语 | 全功能框架 | 全功能框架 |
 | 工具面 | `agent_spawn` / `agent_stop` / `agent_send`（3 个） | Claude Code 风格 `Agent` / `get_subagent_result` / `steer_subagent` | `subagent` + 管理/状态/控制工具族 |
 | 预定义角色 | 无——由 prompt 定义 | 自定义类型 `.pi/agents/*.md`（frontmatter） | 8 个内置（scout / reviewer / worker / oracle…） |
-| 并行 | 无并发上限（一 agent 一进程） | 队列，默认并发 4 | 有 spawn / turn / usage budget |
+| 并行 | 默认不限（一 agent 一进程；可选 `PI_SUBAGENT_MAX_AGENTS` 限制同时活着的子代理数） | 队列，默认并发 4 | 有 spawn / turn / usage budget |
 | 默认限制 | 无（可选 `timeoutMs`） | graceful turn limits | turn / usage budget |
 | 可观测性 | pi 原生卡片 + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | 嵌套 | opt‑in，有深度上限（默认 1） | opt‑in、有深度上限 | recursion guard |
@@ -96,6 +97,7 @@ Pi 调用 `agent_send` 向运行中的 agent 注入重定向消息（当前 turn
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | 子 agent 会话存放目录；设置可迁移位置。`<agentDir>` 为 pi 的 agent 目录（默认 `~/.pi/agent`，遵循 pi 的 `PI_CODING_AGENT_DIR`）。 |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | 委派最多能到几层。`1` = 根派活、子执行；设 `2` 或更大才允许子 agent 再派。到了上限的会话根本没有 `agent_spawn` 工具。 |
 | `PI_SUBAGENT_USAGE` | 开启 | 记账总开关，进程启动时读一次。设 `off`（不分大小写）则整条链路关闭：子代理的花费不再记进本会话，footer 只剩父会话自己的账。 |
+| `PI_SUBAGENT_MAX_AGENTS` | 未设（不限） | 本会话里同时**活着**（running）的子代理数量上限，进程启动时读一次。正整数生效：超出的 `agent_spawn` 与 `agent_send` 唤醒都在队列里排队，不立即启动；未设 / `0` / 非法值 = 不限。排队中的代理在 widget 里显示为 `queued (N ahead)`，并且仍然可寻址：对**排队的 spawn** 调 `agent_stop` 就是取消它（从未启动，直接掸掉）；对**排队的唤醒**只丢那条等着的消息，代理保持 idle。排到队首时会自己开始。计数只在本会话进程内，不跨机器、不跨实例；排队的 spawn 不占任何子进程。 |
 
 父进程还会给每个子进程注入 `PI_SUBAGENT_AGENT_ID` 和 `PI_SUBAGENT_DEPTH` —— 子进程靠它们知道自己的 id 和所处位置。这两个不是设置项；自己设只会让会话对自己的位置产生错误认知。
 

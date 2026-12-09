@@ -56,13 +56,18 @@ export interface RegisteredAgent {
 /** Narrow widget surface — index.ts adapts the TUI AgentWidget to it. */
 export interface WidgetSurface {
 	/** `status` = the row's lifecycle state at registration (background settle = running;
-	 *  foreground resident = idle — never a terminal status: the widget's terminal
-	 *  cleanup removes such rows immediately). */
-	add(agent: RegisteredAgent, status?: "running" | "idle"): void;
+	 *  foreground resident = idle; waiting for a quota slot = queued — never a
+	 *  terminal status: the widget's terminal cleanup removes such rows immediately).
+	 *  `ahead` is the queue position, meaningful only for `queued`. */
+	add(agent: RegisteredAgent, status?: "running" | "idle" | "queued", ahead?: number): void;
 	/** `result` feeds the widget's lifetime progress meta; undefined = unknown. */
 	remove(agentId: string, result?: WidgetResult): void;
-	/** In-place status update (idle ⇄ running for persistent agents). */
-	setStatus?(agentId: string, status: "idle" | "running"): void;
+	/** In-place status update (idle ⇄ running ⇄ queued for persistent agents). */
+	setStatus?(agentId: string, status: "idle" | "running" | "queued"): void;
+	/** Rewrite a waiting agent's queue line; undefined clears it. */
+	setQueueNote?(agentId: string, ahead: number | undefined): void;
+	/** A queued spawn was admitted: running, with its clock restarted. */
+	setRunning?(agentId: string, startedAt: number): void;
 	dispose(): void;
 }
 
@@ -74,6 +79,11 @@ interface AgentRegistryDeps {
 	getWidget?: () => WidgetSurface | null;
 	/** This process is itself a child agent ("@parent" is deliverable upward). */
 	hasParent?: boolean;
+	/** A sub-agent slot was released (ended, stopped, or went idle). The quota
+	 *  queue (index.ts) pumps here — the registry is the one place that knows a
+	 *  run stopped occupying its pool, so every freeing path reports through one
+	 *  seam instead of each caller remembering to. */
+	onSlotFree?: () => void;
 }
 
 export class AgentRegistry {
@@ -81,6 +91,7 @@ export class AgentRegistry {
 	private readonly notify: AgentRegistryDeps["notify"];
 	private readonly getWidget: NonNullable<AgentRegistryDeps["getWidget"]>;
 	private readonly hasParent: boolean;
+	private readonly onSlotFree: () => void;
 	/** Names handed out this session — re-roll on collision (pool ~200). */
 	private readonly usedNames = new Set<string>();
 	/** Ids taken by a spawn that has not registered yet (`claimAgentId`). */
@@ -90,6 +101,7 @@ export class AgentRegistry {
 		this.notify = deps.notify;
 		this.getWidget = deps.getWidget ?? (() => null);
 		this.hasParent = deps.hasParent ?? false;
+		this.onSlotFree = deps.onSlotFree ?? (() => {});
 	}
 
 	/**
@@ -140,11 +152,16 @@ export class AgentRegistry {
 	}
 
 	/** Track a background agent: registry entry + widget row. The claim taken at
-	 *  spawn time ends here — the map is the authority from now on. */
-	register(agent: RegisteredAgent, status: "running" | "idle" = "running"): void {
+	 *  spawn time ends here — the map is the authority from now on.
+	 *
+	 *  `queued` is a real tracked state: a spawn the quota made wait is
+	 *  addressable (agent_stop/agent_send must find it) and visible (the widget
+	 *  says `queued (n ahead)`), but it is NOT admitted — it has no child, so the
+	 *  quota count (admitted()) skips it until spawnAndSend runs. */
+	register(agent: RegisteredAgent, status: "running" | "idle" | "queued" = "running", ahead?: number): void {
 		this.pendingClaims.delete(agent.agentId);
 		this.agents.set(agent.agentId, agent);
-		this.getWidget()?.add(agent, status);
+		this.getWidget()?.add(agent, status, ahead);
 	}
 
 	lookup(agentId: string): RegisteredAgent | undefined {
@@ -170,6 +187,9 @@ export class AgentRegistry {
 				// Resident — no remove, no stop. The widget row flips to idle so
 				// the agent stays addressable (agent_stop removes it later).
 				this.getWidget()?.setStatus?.(agent.agentId, "idle");
+				// Its turn is over: the slot it held goes back to the pool, exactly as
+				// it does when a non-persistent agent is removed below.
+				this.onSlotFree();
 			}
 			return;
 		}
@@ -196,14 +216,49 @@ export class AgentRegistry {
 		if (!agent?.sendMessage) return false;
 		const ok = await agent.sendMessage(text);
 		// A delivered message woke an idle persistent agent — the widget row
-		// flips back to running (spinner resumes). Harmless for running rows.
-		if (ok) this.getWidget()?.setStatus?.(target, "running");
+		// flips back to running (spinner resumes), and any queued-delivery note
+		// goes away: the message is not waiting for anything any more.
+		if (ok) {
+			this.getWidget()?.setQueueNote?.(target, undefined);
+			this.getWidget()?.setStatus?.(target, "running");
+		}
 		return ok;
 	}
 
-	/** Flip a persistent agent's widget row back to idle (wake finished). */
+	/** The agents the quota counts: `running` (first turn under way, or a woken
+	 *  resident). A queued spawn, an idle resident and a terminal agent are not
+	 *  admitted — none of them is driving a model request (SPEC: 子代理数量配额). */
+	admitted(): number {
+		let n = 0;
+		for (const agent of this.agents.values()) if (agent.status === "running") n++;
+		return n;
+	}
+
+	/** A queued spawn was admitted: its row leaves the queue for the running
+	 *  state, with its clock restarted at admission (agent-process.ts). */
+	markRunning(agentId: string): void {
+		this.getWidget()?.setQueueNote?.(agentId, undefined);
+		this.getWidget()?.setRunning?.(agentId, this.agents.get(agentId)?.startedAt ?? Date.now());
+	}
+
+	/** An idle persistent agent's message is waiting for a slot: the agent
+	 *  itself stays idle (it is not running and holds nothing) — only the row
+	 *  says a delivery is pending. */
+	markQueued(agentId: string): void {
+		this.getWidget()?.setStatus?.(agentId, "queued");
+	}
+
+	/** Rewrite one waiting agent's queue position (a pump moved the line). */
+	markAhead(agentId: string, ahead: number): void {
+		this.getWidget()?.setQueueNote?.(agentId, ahead);
+	}
+
+	/** Flip a persistent agent's widget row back to idle (wake finished). A
+	 *  canceled queued delivery lands here too, so the note goes with it. */
 	markIdle(agentId: string): void {
+		this.getWidget()?.setQueueNote?.(agentId, undefined);
 		this.getWidget()?.setStatus?.(agentId, "idle");
+		this.onSlotFree();
 	}
 
 	/** agent_stop path: graceful stop + removal (no notification).
@@ -244,6 +299,9 @@ export class AgentRegistry {
 		// Only touch the widget for agents we actually tracked — a spawn-
 		// failure completion never registered, so delete() returns false and
 		// the widget stays untouched (no spurious requestRender).
-		if (this.agents.delete(agentId)) this.getWidget()?.remove(agentId, result);
+		if (!this.agents.delete(agentId)) return;
+		this.getWidget()?.remove(agentId, result);
+		// Whatever this agent was holding goes back to the pool.
+		this.onSlotFree();
 	}
 }

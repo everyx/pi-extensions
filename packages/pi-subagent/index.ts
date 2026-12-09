@@ -37,9 +37,16 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { AgentProcess, canDelegate, childEnv, readDepth, resumePathError } from "./agent-process.js";
+import {
+	type AgentCompletion,
+	AgentProcess,
+	canDelegate,
+	childEnv,
+	readDepth,
+	resumePathError,
+} from "./agent-process.js";
 import { deliverNotification, finishFailedWake, notifyWake, redeliverReport } from "./completion.js";
-import { TOOL_COPY } from "./copy.js";
+import { canceledWakeResult, notStartedError, queuedSpawnResult, queuedWakeResult, TOOL_COPY } from "./copy.js";
 import { MSG_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
@@ -47,10 +54,17 @@ import { resolveModel } from "./model.js";
 import { NOTIFICATION_CUSTOM_TYPE } from "./notification.js";
 import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
+import { MAX_AGENTS_ENV, type QueueClaim, type QueueEntry, readMaxAgents, SpawnQueue } from "./quota.js";
 import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
 import { resolveSpawnId, writeIdentity } from "./session-identity.js";
-import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
+import {
+	CANCELED_BEFORE_START,
+	finishWhenDrained,
+	runSpawnSession,
+	type SpawnOutcome,
+	type SpawnSessionAgent,
+} from "./spawn-session.js";
 import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
 import { completionReport, createSubtreeDisplay, createTreeTelemetry } from "./tree-display.js";
 import type { SubagentDetails } from "./types.js";
@@ -200,9 +214,12 @@ function widgetSurface(): WidgetSurface {
 	const s = shared();
 	const w = s.widget;
 	return {
-		add: (agent, status) => {
-			s.liveTree.add(agent.agentId, MY_AGENT_ID);
-			w?.add(agent as AgentProcess, status);
+		add: (agent, status = "running", ahead) => {
+			// A queued agent is not alive yet: it has no child, so it must not
+			// enter the live tree (whose whole job is to decide whether an agent's
+			// subtree keeps it held). Its row is the only surface it belongs to.
+			if (status !== "queued") s.liveTree.add(agent.agentId, MY_AGENT_ID);
+			w?.add(agent as AgentProcess, status, ahead);
 		},
 		// A dead agent's whole subtree is dead: the processes die with it and
 		// never report their own removal, so row cleanup follows the same
@@ -210,10 +227,17 @@ function widgetSurface(): WidgetSurface {
 		remove: (agentId, result) => {
 			const ids = s.liveTree.remove(agentId);
 			if (!w) return;
-			for (const id of ids) w.remove(id, id === agentId ? result : "stopped");
+			// The agent's own row goes even when the tree never held it: a queued
+			// spawn is tracked (it has a row) but is not alive (no tree entry), so
+			// the cascade alone would leave its row behind.
+			w.remove(agentId, result);
+			for (const id of ids) if (id !== agentId) w.remove(id, "stopped");
 		},
 		setStatus: (agentId, status) => {
 			w?.setStatus(agentId, status);
+			// `queued` is a display-only state: a not-yet-started agent has nothing
+			// to report upward (the tree above only hears about agents that exist).
+			if (status === "queued") return;
 			// A resident agent's row outlives its turn, so a status change is news
 			// for the tree above: idle when the turn ended, running when a message
 			// woke it. Only agents we still track — a row for one we let go is not a
@@ -234,6 +258,8 @@ function widgetSurface(): WidgetSurface {
 			// only goes unnoticed because an existing row keeps its own.
 			if (agent) s.tree.add({ agentId, label: agent.label, startedAt: agent.startedAt ?? Date.now() }, status);
 		},
+		setQueueNote: (agentId, ahead) => w?.setQueueNote(agentId, ahead),
+		setRunning: (agentId, startedAt) => w?.setRunning(agentId, startedAt),
 		dispose: () => w?.dispose(),
 	};
 }
@@ -369,13 +395,52 @@ async function handleMessage(
 	registry: AgentRegistry,
 	msg: AgentMessage,
 	outbound: boolean,
-): Promise<{ ok: boolean; verb?: string; error?: string }> {
+): Promise<{ ok: boolean; verb?: "delivered" | "queued"; ahead?: number; error?: string }> {
+	// A spawn the quota made wait is tracked but not admitted: it has no child,
+	// so there is no channel to steer. Name the reason instead of letting the
+	// router report it as "not running any more" — the next action is to wait
+	// for the queue, not to spawn again.
+	if (msg.to !== "@parent") {
+		const queuedId = msg.to.startsWith("@") ? msg.to.slice(1) : msg.to;
+		if (registry.lookup(queuedId)?.status === "queued") {
+			return { ok: false, error: notStartedError(queuedId) };
+		}
+	}
 	const d = registry.route(msg);
 	switch (d.kind) {
 		case "child": {
 			// Point-to-point delivery to a direct child. Cross-level coordination
 			// is the LLM's job: it addresses only ids it knows, hop by hop.
 			const text = `${formatFrom(d.message.from)}${d.message.message}`;
+			const target = registry.lookup(d.childId);
+			// Waking an idle persistent agent runs a turn, so it is an admission
+			// like any spawn (SPEC: 唤醒也要过配额): with no room, the message
+			// waits in the same FIFO and the agent stays idle (it holds nothing).
+			if (target?.persistent && target.status === "completed") {
+				const s = shared();
+				const claim = s.queue.claim(registry.admitted());
+				if (!claim) {
+					// One waiting agent holds one entry: a second message joins the first
+					// (both are delivered together, each with its own from-prefix), so one
+					// cancel cancels the whole pending delivery rather than half of it.
+					const waiting = s.queue.find(d.childId);
+					if (waiting?.kind === "wake") {
+						waiting.message += `\n${text}`;
+						return { ok: true, verb: "queued", ahead: s.queue.aheadOf(d.childId) };
+					}
+					const ahead = s.queue.enqueue({ kind: "wake", agentId: d.childId, message: text });
+					registry.markQueued(d.childId);
+					refreshQueueNotes();
+					return { ok: true, verb: "queued", ahead };
+				}
+				try {
+					const ok = await registry.deliver(d.childId, text);
+					return ok ? { ok: true, verb: "delivered" } : { ok: false, error: `delivery to ${d.childId} failed` };
+				} finally {
+					s.queue.settle(claim);
+					pumpQueue();
+				}
+			}
 			const ok = await registry.deliver(d.childId, text);
 			return ok ? { ok: true, verb: "delivered" } : { ok: false, error: `delivery to ${d.childId} failed` };
 		}
@@ -434,6 +499,9 @@ export function onChildMessage(msg: AgentMessage): void {
 export function scheduleOrphanFallback(s: SubagentState, generation: number, graceMs = ORPHAN_GRACE_MS): void {
 	setTimeout(() => {
 		if (s.adopted || s.detachGen !== generation) return;
+		// Nobody is coming: the agents stop and the queue is dropped rather than
+		// started under a code path that is no longer loaded.
+		s.queue.clear();
 		void s.registry.shutdown();
 		s.pending?.dispose();
 	}, graceMs).unref();
@@ -459,10 +527,18 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 		notify: (agent, completion) => deliverNotification(agent, completion),
 		getWidget: () => widgetSurface(),
 		hasParent: HAS_PARENT,
+		// The registry is the one place that knows a run stopped occupying the pool
+		// (finished, stopped, or went idle), so the queue pumps from its seam rather
+		// than from every caller that happens to free a slot.
+		onSlotFree: () => pumpQueue(),
 	});
 	const s: SubagentState = {
 		pi,
 		registry,
+		// The knob, read once per process: `PI_SUBAGENT_MAX_AGENTS` is an
+		// environment variable, so nothing can change it at runtime — and the
+		// quota that lives in this process dies with it (SPEC: 子代理数量配额).
+		queue: new SpawnQueue(readMaxAgents(process.env[MAX_AGENTS_ENV])),
 		liveTree: createLiveTree(),
 		tree: createTreeTelemetry(HAS_PARENT, MY_AGENT_ID),
 		widget: null,
@@ -476,6 +552,243 @@ function adoptOrCreate(pi: ExtensionAPI): SubagentState {
 	};
 	writeState(s);
 	return s;
+}
+
+// ─── The quota queue ──────────────────────────────────
+//
+// Everything above the queue is bookkeeping (quota.ts); this is where a waiting
+// entry actually starts or is given up on. Two entries share one FIFO and one
+// pool because both need the same thing — a sub-agent that is not running:
+//
+//   spawn → the roster's onStarted wiring runs the child (the tool call's own
+//           admission is `launch()` called directly)
+//   wake  → deliver the message that was waiting, which starts a turn
+//
+// The registry reports every released slot through `onSlotFree` (completion,
+// agent_stop, idle), so a pump happens exactly when the count can have changed.
+// Session shutdown clears the queue instead of pumping it: those agents end
+// with the conversation (SPEC: 子代理数量配额).
+
+/**
+ * Start as many waiting entries as the quota allows, then rewrite every
+ * waiting row's position. Called from `onSlotFree`, from a spawn that released
+ * its own reservation, and from a reload that adopted a still-queued state.
+ */
+export function pumpQueue(): void {
+	const s = readState();
+	if (!s) return;
+	for (;;) {
+		const head = s.queue.head();
+		if (!head) break;
+		// Nothing to start yet: every entry after this one waits for it too.
+		const claim = s.queue.claim(s.registry.admitted());
+		if (!claim) break;
+		s.queue.shift();
+		startQueueEntry(s, head, claim);
+	}
+	refreshQueueNotes();
+}
+
+/**
+ * The queue moved, so every position did: one pass over the waiting list, not a
+ * patch per change. `ahead` is the number of entries before it — the same
+ * number the tool result said at enqueue time, kept honest now.
+ */
+function refreshQueueNotes(): void {
+	const s = readState();
+	if (!s) return;
+	s.queue.entries().forEach((entry, at) => {
+		const id = entry.kind === "spawn" ? entry.agent.agentId : entry.agentId;
+		s.registry.markAhead(id, at);
+	});
+}
+
+function settleAndPump(s: SubagentState, claim: QueueClaim): void {
+	s.queue.settle(claim);
+	refreshQueueNotes();
+	pumpQueue();
+}
+
+/**
+ * Cancel a spawn that is still waiting for a slot: out of the line, out of the
+ * registry, nothing to signal.
+ *
+ * This is the queued-spawn half of agent_stop, and it is one function because a
+ * tool call can be cancelled (`Esc`) while its spawn waits — the abort is the
+ * caller's own stop, so it must leave exactly the state an explicit stop would.
+ * No child exists yet (agent-process.ts defers the client until admission), so
+ * `stop()` takes its never-admitted branch: status stopped, nothing signalled.
+ *
+ * A missing queue entry means the spawn is no longer waiting — the pump already
+ * took it, and from there `runSpawnSession` owns the cancel (its own abort
+ * listener plus spawnAndSend's refusal), not this function.
+ */
+function cancelQueuedSpawn(agentId: string): void {
+	const s = shared();
+	if (!s.queue.remove(agentId)) return;
+	refreshQueueNotes();
+	const agent = s.registry.lookup(agentId);
+	if (!agent) return;
+	s.tree.remove(agentId, "stopped");
+	void s.registry.stopAndRemove(agentId).catch(() => {});
+}
+
+/**
+ * The wiring a spawn's child gets the moment it accepts its task: registry row,
+ * identity sidecar, tree telemetry, completion chain. One function for both
+ * admission paths (the tool call's own launch and the queue's later one), so
+ * neither can drift — and the only place a `queued` row becomes a running one.
+ *
+ * It takes no ctx: a queued spawn is launched long after the execute that built
+ * it returned (possibly after a reload), so the surfaces were built at spawn
+ * time and this wiring must not touch one.
+ *
+ * `gen` is the conversation the spawn was built in. A launch still in flight
+ * when the conversation switches belongs to nobody: it is stopped here instead
+ * of registered — shutdown() already walked the agents it knew about, so nothing
+ * else would ever stop this child, and a row in the next session would be a
+ * ghost no completion chain could remove.
+ */
+export function startSpawn(a: SpawnSessionAgent, gen: number): void {
+	const s = shared();
+	if (s.convGen !== gen) {
+		// The name was claimed for a spawn the next conversation never hears
+		// about, so it goes back to the pool rather than staying reserved for the
+		// life of the process.
+		s.registry.releaseAgentId(a.agentId);
+		void a.stop().catch(() => {});
+		return;
+	}
+	const registry = s.registry;
+	const tree = s.tree;
+	registry.register(a as AgentProcess);
+	// A spawn the quota made wait arrives here with a `queued` row: admission is
+	// this moment, so the same call restarts its clock. Idempotent — a directly
+	// launched spawn's row is already running from the timestamp it reports.
+	registry.markRunning(a.agentId);
+	// Record the id beside the session, so a later resume can take it back
+	// instead of inventing a new one. Written here because this is the first
+	// moment the child's session path exists; failure is not worth reporting
+	// (the spawn worked).
+	if (a.sessionPath) {
+		writeIdentity(a.sessionPath, {
+			agentId: a.agentId,
+			label: a.label,
+			model: a.model,
+			startedAt: a.startedAt,
+		});
+	}
+	tree.add(a, "running"); // up-report: my child exists
+	void a
+		.waitForCompletion()
+		.then((completion) =>
+			finishWhenDrained({
+				agentId: a.agentId,
+				live: s.liveTree,
+				onHeld: () => registry.markIdle(a.agentId),
+				finish: () => {
+					// Second lock, redundant today: a released waiter runs in a
+					// microtask off shutdown, while `ended` is still true, so the
+					// delivery gates would drop this report anyway. Kept because
+					// that is an ordering accident, not a guarantee — this is the
+					// check that already knows if shutdown's shape ever changes.
+					if (shared().convGen !== gen) return;
+					// What to report is a decision (tree-display.ts); this is
+					// the only place that applies it.
+					const report = completionReport(a, completion);
+					if (report.op === "add") tree.add(a, report.status);
+					else tree.remove(a.agentId, report.status);
+					// Nothing awaits this closure's body (the library calls it and
+					// moves on), so an async rejection here has no catcher by
+					// construction — it would surface as an uncaught crash.
+					void registry.complete(a as AgentProcess, completion).catch(() => {});
+				},
+			}),
+		)
+		// Defensive: waitForCompletion is deadline-bounded and never rejects
+		// today — if it ever does, clean up without notifying.
+		.catch(() => {
+			tree.remove(a.agentId, "stopped");
+			registry.stopAndRemove(a.agentId);
+		});
+}
+
+/** One entry leaves the queue: start the child, or deliver the message. */
+function startQueueEntry(s: SubagentState, entry: QueueEntry, claim: QueueClaim): void {
+	if (entry.kind === "wake") {
+		const agent = s.registry.lookup(entry.agentId);
+		// Gone: the agent was stopped while its message waited. The message has
+		// nowhere to go, which is exactly what that stop asked for.
+		if (!agent) {
+			settleAndPump(s, claim);
+			return;
+		}
+		void s.registry
+			.deliver(entry.agentId, entry.message)
+			.then((ok) => {
+				if (!ok) failQueuedWake(s, agent);
+			})
+			.catch(() => {}) // delivery failure is reported, never thrown out of a queue
+			.finally(() => settleAndPump(s, claim));
+		return;
+	}
+	// A spawn the agent itself has already put to a terminal state must not be
+	// started: this entry is external input (a reload adopts it from the shared
+	// state), and a child behind a "stopped" status is a process nothing owns.
+	// `stoppedByControl` is the other half of that fact for an agent stopped
+	// between the queue and here.
+	const status = entry.agent.status;
+	if (status === "stopped" || status === "completed" || status === "failed" || entry.agent.stoppedByControl) {
+		settleAndPump(s, claim);
+		return;
+	}
+	let launched: Promise<SpawnOutcome>;
+	try {
+		launched = entry.launch();
+	} catch {
+		// A synchronous throw would leak the reservation for good: the entry is
+		// already out of the queue, so this is the only place that could settle it.
+		settleAndPump(s, claim);
+		return;
+	}
+	void launched
+		.then((outcome) => {
+			if (outcome.kind === "spawn-failed") return reportQueuedSpawnFailure(s, entry.agent, outcome.error);
+			return undefined;
+		})
+		.catch(() => {}) // a throw already stopped the agent (runSpawnSession)
+		.finally(() => settleAndPump(s, claim));
+}
+
+/**
+ * A queued spawn could not start. The model was told it was queued, so the
+ * failure has to reach it the same way a completion does — through the
+ * registry's completion policy (report, then forget).
+ */
+async function reportQueuedSpawnFailure(s: SubagentState, agent: RegisteredAgent, error: string): Promise<void> {
+	const completion: AgentCompletion = {
+		status: "failed",
+		output: `Agent did not start: ${error}`,
+		stats: { tokens: 0, toolUses: 0, durationMs: 0 },
+	};
+	await s.registry.complete(agent, completion).catch(() => {});
+}
+
+/**
+ * A queued wake could not be delivered. Same shape a failed wake takes: report
+ * it, drop the row, and let the agent go — an agent that cannot take a message
+ * is not addressable, and leaving it idle would only invite another try that
+ * fails the same way.
+ */
+function failQueuedWake(s: SubagentState, agent: RegisteredAgent): void {
+	s.tree.remove(agent.agentId, "failed");
+	void s.registry
+		.complete(agent, {
+			status: "failed",
+			output: "Could not deliver the queued message.",
+			stats: { tokens: 0, toolUses: 0, durationMs: 0 },
+		})
+		.catch(() => {});
 }
 
 // ─── Live usage accounting ─────────────────────────────────
@@ -650,8 +963,6 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				const startedAt = Date.now();
-
 				// Where my child's subtree telemetry lands: forward to my parent, or
 				// surface on the root widget. One module owns the decision.
 				const subtree = createSubtreeDisplay({
@@ -680,8 +991,17 @@ export default function (pi: ExtensionAPI) {
 				// late event must find itself orphaned rather than write into the state
 				// a successor has already adopted.
 				const gen = shared().convGen;
+				// The surfaces are built HERE, with a fresh ctx, because a queued spawn
+				// starts later — possibly after a reload, when no execute ctx exists and
+				// any captured one throws. Nothing in the admission wiring needs a ctx.
+				ensureWidget(ctx); // widget row added via the registry (non-TUI: no-op)
+				ensurePending(ctx);
+				// Reserve the slot NOW: pi runs one message's tool calls concurrently, so
+				// "the count says there is room" and "the agent is registered running"
+				// are two moments apart (quota.ts). No room = this spawn waits.
+				const claim = s.queue.claim(registry.admitted());
 				let agent: AgentProcess;
-				let outcome: SpawnOutcome;
+				let outcome: SpawnOutcome | undefined;
 				try {
 					agent = new AgentProcess(
 						ownedByConversation(gen, {
@@ -696,6 +1016,9 @@ export default function (pi: ExtensionAPI) {
 							timeoutMs: params.timeoutMs,
 							// Resident after completion (idle, zero token) — explicit opt-in.
 							persistent: params.persistent,
+							// A queued spawn has no child process yet: the client (which spawns
+							// it) is built on admission, so waiting costs no process and no token.
+							deferClient: !claim,
 							// Identity for in-tree messaging: PI_SUBAGENT_AGENT_ID marks this
 							// process as a child (agent_send is registered on every instance).
 							env: childEnv(agentId, MY_DEPTH),
@@ -729,73 +1052,76 @@ export default function (pi: ExtensionAPI) {
 							onActivityChange: (activity) => live.onActivity(agent, activity),
 						}),
 					);
-					outcome = await runSpawnSession(agent, {
-						task,
-						signal,
-						hooks: {
-							onStarting: () =>
-								onUpdate?.({
-									content: [{ type: "text", text: `${spawnVerb(resumed, "ing")} ${agent.label}\u2026` }],
-									details: {
-										label: agent.label,
-										model: agent.model,
-										thinking: agent.thinking,
-									} satisfies SubagentDetails,
-								}),
-							// The child accepted the task: wire widget + registry + the
-							// completion chain here (mechanisms stay on this side of the seam).
-							onStarted: (a) => {
-								ensureWidget(ctx); // widget row added via the registry (non-TUI: no-op)
-								ensurePending(ctx);
-								registry.register(a as AgentProcess);
-								// Record the id beside the session, so a later resume can
-								// take it back instead of inventing a new one. Written here
-								// because this is the first moment the child's session path
-								// exists; failure is not worth reporting (the spawn worked).
-								if (a.sessionPath) {
-									writeIdentity(a.sessionPath, {
-										agentId: a.agentId,
-										label: a.label,
-										model: a.model,
-										startedAt: a.startedAt,
-									});
-								}
-								tree.add(a, "running"); // up-report: my child exists
-								void a
-									.waitForCompletion()
-									.then((completion) =>
-										finishWhenDrained({
-											agentId: a.agentId,
-											live: s.liveTree,
-											onHeld: () => registry.markIdle(a.agentId),
-											finish: () => {
-												// Second lock, redundant today: a released waiter runs in a
-												// microtask off shutdown, while `ended` is still true, so the
-												// delivery gates would drop this report anyway. Kept because
-												// that is an ordering accident, not a guarantee — this is the
-												// check that already knows if shutdown's shape ever changes.
-												if (shared().convGen !== gen) return;
-												// What to report is a decision (tree-display.ts); this is
-												// the only place that applies it.
-												const report = completionReport(a, completion);
-												if (report.op === "add") tree.add(a, report.status);
-												else tree.remove(a.agentId, report.status);
-												// Nothing awaits this closure's body (the library calls it and
-												// moves on), so an async rejection here has no catcher by
-												// construction — it would surface as an uncaught crash.
-												void registry.complete(a as AgentProcess, completion).catch(() => {});
-											},
-										}),
-									)
-									// Defensive: waitForCompletion is deadline-bounded and never
-									// rejects today — if it ever does, clean up without notifying.
-									.catch(() => {
-										tree.remove(a.agentId, "stopped");
-										registry.stopAndRemove(a.agentId);
-									});
+					/**
+					 * The one admission wiring, shared by the tool call (room now) and the
+					 * queue (room later). Reusing it is what keeps the widget row, the
+					 * registry entry, the identity sidecar, the tree and the completion chain
+					 * from existing twice — and it is why the queue only has to know how to
+					 * call `launch()`.
+					 */
+					const launch = (starting?: () => void): Promise<SpawnOutcome> =>
+						runSpawnSession(agent, {
+							task,
+							signal,
+							hooks: {
+								onStarting: () => starting?.(),
+								onStarted: (a) => startSpawn(a, gen),
 							},
-						},
-					});
+						});
+
+					if (!claim) {
+						// The call was already cancelled when the spawn was built. Don't queue
+						// it at all (a slot could free a millisecond later and start it):
+						// the same cancel path as an abort during the wait, minus the entry.
+						if (signal?.aborted) {
+							await agent.stop().catch(() => {});
+							registry.releaseAgentId(agentId);
+							return spawnErrorResult({ error: CANCELED_BEFORE_START }, { label: agent.label });
+						}
+						// No slot: hand the built-but-not-started agent to the queue and
+						// return now — agent_spawn never blocks (SPEC: spawn 不阻塞). It is
+						// registered as `queued` so agent_stop/agent_send can find it and the
+						// widget can show it, but it holds no slot and no child.
+						//
+						// Waiting is the one moment this spawn can be cancelled from outside
+						// (Esc on the tool call): the tool execute is gone, so the queue entry
+						// is the only handle left. The listener therefore lives exactly as long
+						// as the entry does — `onLeave` fires when it starts, is removed or is
+						// dropped with the pool, so a late abort cannot reach an agent that is
+						// already running and the listener cannot outlive the wait.
+						const onAbort = () => cancelQueuedSpawn(agent.agentId);
+						signal?.addEventListener("abort", onAbort, { once: true });
+						const ahead = s.queue.enqueue({
+							kind: "spawn",
+							agent,
+							launch,
+							onLeave: signal ? () => signal.removeEventListener("abort", onAbort) : undefined,
+						});
+						registry.register(agent, "queued", ahead);
+						refreshQueueNotes();
+						return {
+							content: [{ type: "text", text: queuedSpawnResult(agent.agentId, ahead) }],
+							details: {
+								label: agent.label,
+								model: agent.model,
+								thinking: agent.thinking,
+								agentId: agent.agentId,
+								task,
+								queued: true,
+							} satisfies SubagentDetails,
+						};
+					}
+
+					outcome = await launch(() =>
+						onUpdate?.({
+							content: [{ type: "text", text: `${spawnVerb(resumed, "ing")} ${agent.label}\u2026` }],
+							details: {
+								label: agent.label,
+								model: agent.model,
+								thinking: agent.thinking,
+							} satisfies SubagentDetails,
+						}),
+					);
 				} catch (err) {
 					// Neither the constructor nor the spawn produced an agent, so the
 					// claimed id is free again. The constructor is inside this try for
@@ -803,7 +1129,15 @@ export default function (pi: ExtensionAPI) {
 					// the name unusable for the life of the process.
 					registry.releaseAgentId(agentId);
 					return toErrorResult(err);
+				} finally {
+					// The reservation is over either way: the agent registered (admitted()
+					// counts it now) or the spawn failed (the slot was never taken). Pumping
+					// here is what lets the queue move when a reservation, not a run, held
+					// the last slot.
+					if (claim) settleAndPump(s, claim);
 				}
+
+				if (!outcome) return toErrorResult(new Error("spawn produced no outcome"));
 
 				switch (outcome.kind) {
 					case "spawn-failed":
@@ -818,7 +1152,8 @@ export default function (pi: ExtensionAPI) {
 							label: agent.label,
 							model: agent.model,
 							thinking: agent.thinking,
-							startedAt,
+							// Admission time, not construction time (agent-process.ts).
+							startedAt: agent.startedAt,
 						};
 						onUpdate?.({
 							content: [{ type: "text", text: `${spawnVerb(resumed, "ed")} ${agent.label}` }],
@@ -868,7 +1203,25 @@ export default function (pi: ExtensionAPI) {
 			// `@parent`, because there the `@` marks the upward route rather than a
 			// name. Two shapes, two rules — see protocol.ts stripIdRef.
 			const agentId = stripIdRef(params.agent_id);
+			// A waiting agent lives in the queue, not in a running child: take it out
+			// first, so a stop never has to say "had already finished" about an agent
+			// that never began. A queued WAKE is only a pending message — the agent
+			// itself is idle and stays idle (the user cancelled this one delivery, not
+			// the agent). A queued SPAWN is cancelled like any stop: never started, no
+			// child to signal, its row and id go away below.
+			const queued = shared().queue.remove(agentId);
 			const agent = registry.lookup(agentId);
+			if (queued?.kind === "wake") {
+				// Back to idle first, then renumber: the row we just freed is not a
+				// waiting row any more.
+				registry.markIdle(agentId);
+				refreshQueueNotes();
+				return {
+					content: [{ type: "text", text: canceledWakeResult(agentId) }],
+					details: { agentId, label: agent?.label, canceled: true },
+				};
+			}
+			if (queued) refreshQueueNotes();
 
 			if (!agent) {
 				// Card title needs the id: details.agentId drives titleFrom (the
@@ -967,15 +1320,24 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
+			const details = {
+				to: target,
+				message,
+				// Card title shows @id — target label (uniform with agent_stop).
+				label: registry.lookup(target)?.label,
+				agentId: registry.lookup(target)?.agentId,
+			};
+			if (r.verb === "queued") {
+				// The message is in the FIFO, not in the child: the agent stays idle
+				// until a slot frees (SPEC: 唤醒也要过配额).
+				return {
+					content: [{ type: "text", text: queuedWakeResult(target, r.ahead ?? 0) }],
+					details: { ...details, queued: true },
+				};
+			}
 			return {
 				content: [{ type: "text", text: `${r.verb} to ${atId(target)}.` }],
-				// Card title shows @id — target label (uniform with agent_stop).
-				details: {
-					to: target,
-					message,
-					label: registry.lookup(target)?.label,
-					agentId: registry.lookup(target)?.agentId,
-				},
+				details,
 			};
 		},
 
@@ -984,13 +1346,6 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Notification card (user side) ───────────────────
 	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderNotification);
-
-	// The card lands only when pi hands the queued message to the model —
-	// that message event IS the card appearing, so it settles the queued report
-	// line (pending.ts). Until then the line is the only trace of the result.
-	pi.on("message_end", async (event) => {
-		shared().pending?.settle(event.message);
-	});
 
 	// A report that never landed gets another chance. pi settles a run only
 	// when nothing queued will run, so a line still waiting here was lost, not
@@ -1030,6 +1385,11 @@ export default function (pi: ExtensionAPI) {
 	// why state.ts parks them on globalThis. Here we detach; the successor
 	// adopts on session_start(reason "reload").
 	pi.on("session_start", async (event, ctx) => {
+		// The child→parent status channel must be warm before any tool execute
+		// (state.ts explains why `ui` lives on the shared state rather than in
+		// this closure): telemetry from running children arrives on rpc stdout,
+		// not from a tool call.
+		captureUi(ctx);
 		// Every session start arms exactly one sweep: the first one of a process,
 		// the one of a session switch (new/resume/fork), and the reload's
 		// successor (whose departing instance cleared the handle). The guard inside
@@ -1056,6 +1416,10 @@ export default function (pi: ExtensionAPI) {
 				// Dropped on purpose: retrying in place would spin.
 			}
 		}
+		// The queue outlived the swap (its entries have no child, so nothing to
+		// detach): a spawn that was waiting when the module reloaded starts here,
+		// under the successor, with the slots the registry still reports.
+		pumpQueue();
 	});
 
 	// ── Cleanup on exit ─────────────────────────────────
@@ -1104,6 +1468,11 @@ export default function (pi: ExtensionAPI) {
 		// waiter is released by liveTree.clear() below), and that chain would
 		// otherwise notify a runner pi has already invalidated.
 		const s = shared();
+		// The queue dies with the conversation it belongs to: every entry is a
+		// cancel (nothing was started, so there is nothing to stop) and the agents
+		// behind them are registered, so registry.shutdown() takes them down below.
+		// Reload is the exception and returns above: there the queue is handed on.
+		s.queue.clear();
 		// The handle is still good for the instant the bills below need, so it is
 		// captured before the state gives it up. Order matters three ways:
 		// `ended`/`convGen` must flip first (their job is to suppress notifications
