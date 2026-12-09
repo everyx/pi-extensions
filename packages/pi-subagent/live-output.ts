@@ -24,12 +24,17 @@ export interface LiveSurfaces {
 	tree: { activity(agent: LiveAgent): void };
 }
 
+/** What the card body may be told about a running agent's activity. The wait
+ *  for a retry is excluded by the type: the card body is a replayable activity
+ *  stream and a backoff sleep has no replay meaning (event-interpret.ts). */
+export type CardActivity = Exclude<AgentActivity, { kind: "throttled" }>;
+
 /** The spawn tool's own card. Absent for a background spawn: no card exists. */
 export interface CardSink {
 	/** A streamed text delta (the card keeps its own accumulation). */
 	delta(text: string): void;
 	/** A thinking/tool transition. */
-	activity(activity: AgentActivity): void;
+	activity(activity: CardActivity): void;
 }
 
 export interface LiveChannels {
@@ -51,8 +56,9 @@ export function createLiveChannels(opts: { surfaces: LiveSurfaces; card?: CardSi
 		},
 		onActivity(agent, activity) {
 			publish(agent, activity);
-			// Text arrives through onDelta — the card does not need it twice.
-			if (activity.kind !== "text") opts.card?.activity(activity);
+			// Text arrives through onDelta — the card does not need it twice. And
+			// the retry wait never reaches the card at all: CardActivity says so.
+			if (activity.kind !== "text" && activity.kind !== "throttled") opts.card?.activity(activity);
 		},
 	};
 }

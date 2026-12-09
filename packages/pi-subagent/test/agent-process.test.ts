@@ -140,6 +140,11 @@ class FakeClient {
 
 	emitEvent(event: {
 		type: string;
+		/** auto_retry_start payload (pi emits it before the backoff sleep). */
+		attempt?: number;
+		maxAttempts?: number;
+		delayMs?: number;
+		errorMessage?: unknown;
 		assistantMessageEvent?: {
 			type: string;
 			delta?: unknown;
@@ -464,6 +469,33 @@ describe("AgentProcess — latest activity", () => {
 	it("returns undefined before any message_update", async () => {
 		const { agent } = makeAgent({ cwd: "/tmp" });
 		assert.equal(agent.getLatestActivity(), undefined);
+	});
+
+	it("shows a retry wait while pi is backing off, and drops it on the next real activity", () => {
+		// pi emits auto_retry_start BEFORE the sleep, so this is the only signal
+		// that says "waiting" rather than "stuck".
+		const events: AgentActivity[] = [];
+		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
+
+		fake.emitEvent({
+			type: "auto_retry_start",
+			attempt: 2,
+			maxAttempts: 3,
+			delayMs: 4000,
+			errorMessage: "429 Rate limited",
+		});
+
+		const throttled = { kind: "throttled", attempt: 2, maxAttempts: 3, delayMs: 4000, reason: "429 Rate limited" };
+		assert.deepEqual(events, [throttled], "the widget row is told what it is waiting for");
+		assert.deepEqual(agent.getLatestActivity(), throttled);
+		// NOT a card event: the persistent activity stream is the session replay,
+		// and a backoff wait has no replay meaning.
+		assert.deepEqual(agent.getEvents(), []);
+
+		// A successful retry resumes with real activity (thinking/text/tool), which
+		// overwrites the row — that is the whole cleanup rule, no explicit reset.
+		fake.emitEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "back" } });
+		assert.deepEqual(agent.getLatestActivity(), { kind: "text", text: "back" });
 	});
 
 	it("fires onActivityChange for thinking and tool transitions", async () => {

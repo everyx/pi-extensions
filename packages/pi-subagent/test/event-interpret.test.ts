@@ -220,6 +220,91 @@ describe("interpretEvent — extension_ui_request (in-tree messages)", () => {
 	});
 });
 
+describe("interpretEvent — auto_retry (pi's backoff before a retry sleep)", () => {
+	it("maps auto_retry_start to a throttled activity", () => {
+		const raw = {
+			type: "auto_retry_start",
+			attempt: 2,
+			maxAttempts: 3,
+			delayMs: 4000,
+			errorMessage: "429 Rate limited",
+		};
+		assert.deepEqual(interpretEvent(raw), [
+			{
+				type: "throttled",
+				activity: { kind: "throttled", attempt: 2, maxAttempts: 3, delayMs: 4000, reason: "429 Rate limited" },
+			},
+		]);
+	});
+
+	it("keeps only the first non-empty line of a multi-line error", () => {
+		const raw = {
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 5,
+			delayMs: 500,
+			errorMessage: "\n  upstream overloaded\nretry later\n",
+		};
+		const [ev] = interpretEvent(raw);
+		assert.equal(ev?.type, "throttled");
+		if (ev?.type === "throttled") assert.equal(ev.activity.reason, "upstream overloaded");
+	});
+
+	it("caps the reason at 40 chars, code-point safe", () => {
+		const raw = {
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 5,
+			delayMs: 500,
+			errorMessage: "错".repeat(200),
+		};
+		const [ev] = interpretEvent(raw);
+		if (ev?.type !== "throttled") throw new Error("expected a throttled event");
+		assert.equal(Array.from(ev.activity.reason).length, 40);
+		assert.ok(ev.activity.reason.endsWith("\u2026"));
+	});
+
+	it("maps auto_retry_end to nothing (the next real activity is the cleanup)", () => {
+		// The wait ends by being overwritten (thinking/text/tool), by agent_end →
+		// agent_failed when the budget is spent, or by settle on a stop. So there
+		// is no state for this layer to carry.
+		assert.deepEqual(interpretEvent({ type: "auto_retry_end", success: true, attempt: 1 }), []);
+		assert.deepEqual(
+			interpretEvent({ type: "auto_retry_end", success: false, attempt: 3, finalError: "429 Rate limited" }),
+			[],
+		);
+	});
+
+	it("rejects a malformed auto_retry_start instead of inventing numbers", () => {
+		const base = { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: "boom" };
+		// missing attempt / maxAttempts
+		assert.deepEqual(interpretEvent({ ...base, attempt: undefined }), []);
+		assert.deepEqual(interpretEvent({ ...base, maxAttempts: undefined }), []);
+		// non-finite / non-numeric / zero-or-negative
+		assert.deepEqual(interpretEvent({ ...base, attempt: Number.NaN }), []);
+		assert.deepEqual(interpretEvent({ ...base, attempt: "2" }), []);
+		assert.deepEqual(interpretEvent({ ...base, maxAttempts: "3" }), []);
+		assert.deepEqual(interpretEvent({ ...base, attempt: 0 }), []);
+		assert.deepEqual(interpretEvent({ ...base, attempt: -1 }), []);
+		assert.deepEqual(interpretEvent({ ...base, delayMs: Number.NaN }), []);
+		assert.deepEqual(interpretEvent({ ...base, delayMs: -1 }), []);
+		assert.deepEqual(interpretEvent({ ...base, delayMs: Number.POSITIVE_INFINITY }), []);
+		// self-contradicting counters (pi never emits them; the layer still refuses)
+		assert.deepEqual(interpretEvent({ ...base, attempt: 5, maxAttempts: 3 }), []);
+	});
+
+	it("accepts an empty error message (the row then carries no reason)", () => {
+		const [ev] = interpretEvent({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 1000,
+		});
+		if (ev?.type !== "throttled") throw new Error("expected a throttled event");
+		assert.equal(ev.activity.reason, "");
+	});
+});
+
 describe("interpretEvent — unknown events", () => {
 	it("maps nothing", () => {
 		assert.deepEqual(interpretEvent({ type: "extension_error" }), []);

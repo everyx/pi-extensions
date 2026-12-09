@@ -133,7 +133,7 @@ session: /path/...jsonl
 - 嵌套行（tree telemetry）用 **upsert** 而非 add：同一个 persistent 后代会上报多次（spawn 落定 = running，驻留 = idle，**每次被唤醒 = running**，醒来一轮跑完 = idle），后续几次都是状态变更不是重复——`add` 对已知 id 是 no-op，用它会让该行永远转圈；而**上报过 idle 之后仍要保留 `tracked`**，否则它的 activity 事件会被整批丢掉，行就空在那里
 - 标题行 meta（外层括号 + `·` 分隔，对齐 card header）：`done n/total` 进度 + 实时分段（`n running` / `n idle`）+ 异常计数（`n failed` error 色 / `n stopped`）——行空 widget 消失，计数随下次任务批重置
 - **蜂群降级**：行数超出预算时自动切换——running（活跃）与 failed（异常）行优先，其余折叠为计数行（对齐 Kimi swarm 两档思路）
-- 每行下方追加最新活动摘录（与标题文本起点对齐，实时更新）：工具调用、Thinking...、或最新正文尾部；截断宽度感知终端宽（render 传入），尾部截断
+- 每行下方追加最新活动摘录（与标题文本起点对齐，实时更新）：工具调用、Thinking...、重试退避（`retry 2/3 in 4s: <错误首行>`，见「重试退避的显示」）、或最新正文尾部；截断宽度感知终端宽（render 传入），尾部截断
 
 ## 实现决策
 
@@ -380,6 +380,19 @@ pi 会话是 append-only（`getEntries` 不删条目，`branch()` 只移 leaf）
 注册表的 `widgetSurface()` 因此**永远返回**（不再在非 TUI 下返回 null）：`add`/`remove` 负责更新 `liveTree`，只有绘制部分才看 widget 是否存在。
 
 **词汇单源**：计数词汇 `done n/total · …` = pi-ui `counterParts`；`@id — label` 标题 = views.ts `agentTitle`（widget 行与通知卡共用）；状态图标 = pi-ui card.ts。
+
+### 重试退避的显示（issue #86）
+
+pi 的自动重试在**退避之前**发 `auto_retry_start`：`_prepareRetry` 先 `_emit` 事件、再 `sleep(delayMs)`（`agent-session.js:3243-3257`，本仓解析的 1.8.0 里 emit 在 `:3245`、sleep 在 `:3257`）。而 rpc 模式把所有会话事件全量转发——`session.subscribe` 直接 `output(toJsonEvent(event))`（`rpc-mode.js:240-241`），`json-event.js` 对非 `message_update` 的事件原样透传——所以这两条事件一直在我们的流里，只是原先被当成未知类型丢掉。接它们只为一件事：区分「它在等」和「它卡住了」。沉默几秒和死掉的 agent 在界面上长得一模一样。
+
+- `auto_retry_start` → 覆盖该行最新活动摘录：`retry 2/3 in 4s: <错误首行>`（pi 默认 `baseDelayMs=2000` → 2s/4s/8s，第 2 次是 4s），thinking 样式（复用现有词汇，不加新样式，也不让库包为此发版）。它是普通 activity，所以嵌套 agent 的重试照旧沿树遥测上报，落到持有该行的那个 widget。
+  - 原因只取首行、封顶 **40 字符**（`event-interpret.ts` 的 `firstLine`）：活动行是**尾部截断**（pi-ui `widget.ts` 的 `keep: "tail"`），reason 太长被削掉的会是 `retry n/m in Xs:` 这半句——恰好是说明「它在等而不是卡住」的那半句。
+  - 护栏：`attempt <= maxAttempts`（挡掉 `retry 5/3` 这种自相矛盾行；pi 不会产生，但这一层本来就在挡垃圾数字）；秒数为 0（`baseDelayMs: 0` 是合法配置）时省略 `in Xs`。
+- `auto_retry_end` → 不改状态机、不清行，实际上**什么都不做**（`interpretEvent` 直接回 `[]`）。三条理由：① 成功的重试随后就有真实活动覆盖它，覆盖者是 **thinking / text / tool** 任一（`thinking_delta` 同样覆盖）；② 预算耗尽时 `agent_end` 已经在它**之前**发出并走既有的 `agent_failed` 路径（`agent_end` 由 `agent.prompt()` 内的会话事件发出，`_handlePostAgentRun` 之后才发 `auto_retry_end`；失败判定见 `agent-session.js:1633-1645`，`willRetry` 由 `_willRetryAfterAgentEnd`（`875-889`）算好）；③ 被 stop 的靠 settle 移除行。**下一条真实活动就是清理机制**——额外写一个 reset 只会多出一处可能与真实活动打架的状态。
+  - 「随后」不是「紧接着」：重试要重发请求，首个 delta 可能几秒后才到，这段时间行上挂着已经过完的等待。这是「不额外写 reset」的代价，收口由 settle / idle / remove 兜底。
+- `agent_stop` 与超时（上面 ③ 的依据）：`agent_stop` → `stop()` → `endInput()`（stdin EOF → pi rpc 的 `shutdown()` → 进程退出），退避的 `sleep` 随进程一起消失，不产生需要额外清理的事件；超时升级走 rpc `abort` → `session.abort()`，它内部已经调 `abortRetry()`（`agent-session.js:2113-2122`），所以**不必**另发 `abort_retry`。
+- **不进卡片正文**：卡片正文是会话活动的持久流（可回放、决定卡高），重试是瞬时状态；塞进去得连带改 `RenderEvent` 和渲染器，而它对「这一轮干了什么」没有信息量。状态归 widget，事实归卡片。
+- **已知行为（不属于本 PR 修复范围）**：流式失败前已吐出的部分正文不会被丢弃——重试成功后新正文按 `text_delta` 折叠规则（`agent-process.ts` 里「上一事件是 text 就追加」）与它**粘成一条**。以前重试看不见，现在因为重试可见而可见。
 
 ### 恢复既有会话（2026-10-19）
 

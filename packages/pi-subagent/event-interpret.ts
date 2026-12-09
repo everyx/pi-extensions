@@ -4,7 +4,8 @@
  * The only place pi's rpc protocol vocabulary is mapped onto our domain
  * vocabulary. protocol.ts only classifies lines as response vs event; this
  * module gives events *meaning*: settle notifications, streamed text deltas,
- * thinking/tool-call activity, and model API errors.
+ * thinking/tool-call activity, model API errors, and the auto-retry backoff pi
+ * announces before it sleeps.
  *
  * Since pi v0.84.0 the rpc `message_update` event carries only
  * `assistantMessageEvent` deltas — the cumulative `message` snapshot and the
@@ -23,15 +24,23 @@ import type { WidgetResult } from "@everyx/pi-ui/widget.js";
 import type { AgentMessage, RpcEvent } from "./protocol.js";
 
 /**
- * One unit of sub-agent activity — thinking, streamed text, or a tool call.
+ * One unit of sub-agent activity — thinking, streamed text, a tool call, or a
+ * wait for the model API to accept a retry.
  * Produced here (the semantic layer), consumed by AgentProcess as the event
  * fold and the widget excerpt; consumers decide how to display it (the card
  * body rows in views.ts assemble the "name: args" label).
+ *
+ * `throttled` is deliberately an activity and not a state: it is the answer to
+ * "what is this agent doing right now" (waiting, not computing), which is
+ * exactly what the widget's activity line claims. It is not a card event —
+ * the card body is a replayable activity stream, and a backoff wait has no
+ * replay meaning (issue #86).
  */
 export type AgentActivity =
 	| { kind: "thinking"; text: string }
 	| { kind: "text"; text: string }
-	| { kind: "tool"; name: string; args: string; id?: string };
+	| { kind: "tool"; name: string; args: string; id?: string }
+	| { kind: "throttled"; attempt: number; maxAttempts: number; delayMs: number; reason: string };
 
 /** Closed union of interpreted events — the domain vocabulary. */
 export type AgentEvent =
@@ -39,6 +48,7 @@ export type AgentEvent =
 	| { type: "thinking" }
 	| { type: "tool_call"; activity: Extract<AgentActivity, { kind: "tool" }> }
 	| { type: "text_delta"; delta: string }
+	| { type: "throttled"; activity: Extract<AgentActivity, { kind: "throttled" }> }
 	| { type: "agent_failed"; error: string }
 	| { type: "agent_msg"; message: AgentMessage }
 	| { type: "agent_tree"; event: AgentTreeEvent };
@@ -116,6 +126,38 @@ function summarizeArgs(name: string, args: unknown): string {
  */
 export function interpretEvent(raw: RpcEvent): AgentEvent[] {
 	if (raw.type === "agent_settled") return [{ type: "settled" }];
+
+	if (raw.type === "auto_retry_start") {
+		// pi emits this BEFORE the backoff sleep (agent-session.js _prepareRetry),
+		// so the wait is observable while it is happening — which is the whole
+		// point: an agent that says nothing looks hung, not throttled.
+		const attempt = raw.attempt;
+		const maxAttempts = raw.maxAttempts;
+		const delayMs = raw.delayMs;
+		// `attempt <= maxAttempts` because a self-contradicting row (`retry 5/3`)
+		// is garbage even though pi never emits it: this layer already rejects
+		// invented numbers, so it rejects invented shapes too.
+		if (!isCount(attempt) || !isCount(maxAttempts) || attempt > maxAttempts || !isNonNegativeNumber(delayMs)) return [];
+		return [
+			{
+				type: "throttled",
+				activity: { kind: "throttled", attempt, maxAttempts, delayMs, reason: firstLine(raw.errorMessage) },
+			},
+		];
+	}
+
+	if (raw.type === "auto_retry_end") {
+		// Nothing to do — deliberately, not by omission:
+		//   - success: the retried run resumes with real activity (thinking, text
+		//     or a tool call) that overwrites the wait on its own;
+		//   - budget spent: agent_end was emitted BEFORE this event — it comes out
+		//     of agent.prompt() inside the run (agent-session.js:1535), while this
+		//     one is emitted by _handlePostAgentRun afterwards (:1638) — so the
+		//     existing agent_end → agent_failed path already reports the failure;
+		//   - stopped: the row is removed by the settle/stop path.
+		// A reset here would only be a second writer racing the real activity.
+		return [];
+	}
 
 	if (raw.type === "message_update") {
 		const ae = raw.assistantMessageEvent as
@@ -205,6 +247,34 @@ export function interpretEvent(raw: RpcEvent): AgentEvent[] {
 	return [];
 }
 
+/** A positive attempt counter: a missing/zero/NaN one would render as `0/0`. */
+function isCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * The first line that says something, capped for a one-line widget row.
+ *
+ * Errors arrive as paragraphs (a provider message plus its own explanation);
+ * the first line is the head that names the cause. The cap exists so the whole
+ * `retry n/m in Xs: reason` sentence stays inside a normal terminal width: the
+ * widget's activity row is TAIL-truncated (pi-ui widget.ts, keep: "tail"), so
+ * an over-long reason would eat the head — the `retry n/m in Xs:` half that
+ * tells the reader it is waiting rather than stuck.
+ */
+function firstLine(text: unknown, max = 40): string {
+	const lines = typeof text === "string" ? text.split(/\r?\n/) : [];
+	const line = lines.map((l) => l.trim()).find((l) => l) ?? "";
+	// Code-point-safe, like summarizeArgs: slicing UTF-16 at the cap can split a
+	// surrogate pair and emit U+FFFD.
+	const chars = Array.from(line);
+	return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : line;
+}
+
 /** Validate an untrusted tree-event payload, op by op. Undefined = malformed. */
 function parseTreeEvent(value: unknown): AgentTreeEvent | undefined {
 	if (!value || typeof value !== "object") return undefined;
@@ -242,5 +312,15 @@ function isActivity(value: unknown): value is AgentActivity {
 	const v = value as Record<string, unknown>;
 	if (v.kind === "thinking" || v.kind === "text") return typeof v.text === "string";
 	if (v.kind === "tool") return typeof v.name === "string" && typeof v.args === "string";
+	// Forwarded retry waits (a nested agent's own child): same row, same surface.
+	if (v.kind === "throttled") {
+		return (
+			isCount(v.attempt) &&
+			isCount(v.maxAttempts) &&
+			v.attempt <= v.maxAttempts &&
+			isNonNegativeNumber(v.delayMs) &&
+			typeof v.reason === "string"
+		);
+	}
 	return false;
 }
