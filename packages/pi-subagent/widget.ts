@@ -118,6 +118,14 @@ export class AgentWidget {
 export function activityToRows(activity: AgentActivity | undefined): WidgetRow[] {
 	if (!activity) return [];
 	if (activity.kind === "thinking") return [{ style: "thinking", content: "Thinking..." }];
+	// A slot wait is this machine's queue, not the provider's backoff, but it is
+	// the same kind of fact: waiting, not working. The numbers say how crowded
+	// the cap is, so a stuck-looking row is legible as a queue. Kept short on
+	// purpose — the row is tail-truncated, and `(2/3)` is the part that must
+	// survive on a narrow terminal.
+	if (activity.kind === "gated") {
+		return [{ style: "thinking", content: `waiting: slot ${activity.held}/${activity.max}` }];
+	}
 	// A retry backoff is waiting, not working — the row says so, so silence is
 	// not read as a hung agent. Seconds, because the row is read at a glance
 	// and milliseconds are noise there.

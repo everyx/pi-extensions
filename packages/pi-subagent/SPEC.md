@@ -394,6 +394,32 @@ pi 的自动重试在**退避之前**发 `auto_retry_start`：`_prepareRetry` �
 - **不进卡片正文**：卡片正文是会话活动的持久流（可回放、决定卡高），重试是瞬时状态；塞进去得连带改 `RenderEvent` 和渲染器，而它对「这一轮干了什么」没有信息量。状态归 widget，事实归卡片。
 - **已知行为（不属于本 PR 修复范围）**：流式失败前已吐出的部分正文不会被丢弃——重试成功后新正文按 `text_delta` 折叠规则（`agent-process.ts` 里「上一事件是 text 就追加」）与它**粘成一条**。以前重试看不见，现在因为重试可见而可见。
 
+### 请求并发上限（issue #85 的降级版，2026-12）
+
+问题：多个子代理同时发请求，撞上 provider 的限流，各自失败、各自重试，越撞越多。上游若能在 provider 侧排队，那是根上的解；这里做的是**我们自己这侧的排队**——不假设 provider 有任何队列能力。改的是机制，不是失败处理。
+
+- **旋钮**：`PI_SUBAGENT_MAX_REQUESTS`，整数 ≥1 生效；未设 / 空 / `0` / 非法值 → **不限**（与加开关前完全一致）。非法值按不限处理（fail-open）：这是限流器，笔误不该悄悄把整台机器掐成并发 1；不限就是现状，可观察。
+- **名额**：`<agentDir>/subagent-slots/slot-<i>.lock`（`i` 在 `0..max-1`），`fs.openSync(path, "wx")` 原子创建后写 `{ pid, at }`。**同一 `<agentDir>` 的进程共享**（池子按 agent dir 分域，不是整机）。陈旧判定顺序：先 `process.kill(pid, 0)`（`ESRCH` ⇒ 死；`EPERM` 算活），再兜底看 `at` 是否超过租约（默认 10 分钟，`PI_SUBAGENT_SLOT_LEASE_MS`）；文件内容读不出时用 mtime 判断（刚创建、正在写的文件不能当成陈旧）。**回收是原子的**：`rename` 先独占地把文件移走（只有一个赢家），再比对内容确实是刚才判定陈旧的那份才 `unlink`；若移走的是别人刚建好的活口，只在原路径仍空时放回。写入失败的格子直接删掉（留着一个读不出主人的空文件等于占坑到租约到期）。
+- **取名额**（`request-slots.ts` 的 `acquireSlot`）：轮询（150ms ±50ms 抖动）；每个 waiter 的**截止时刻**另带 0–50% 抖动（`deadline = waitMs * (1 + random() * 0.5)`）：所有等待方在同一瞬间一起放弃，就是在 provider 最忙、限制最不能失效的那一刻再制造一次尖峰；`signal.aborted`（Esc）立刻返回 `null`；超过自己的截止时刻（默认 60s，`PI_SUBAGENT_SLOT_WAIT_MS`，下限 100ms）也返回 `null`。**`null` 的含义是放行，不是失败**：宁可短暂超限，也不能让一个子代理永久卡住。`release()` 幂等，且只删仍属于本进程的文件（请求期超过租约、名额已被别人回收时，删别人的文件等于拆掉限流器）。
+- **接线点**：`before_provider_request` —— pi-ai 每个 provider api 模块都在发请求前 `await options.onPayload`；**同一请求内的 HTTP 重试走 `retryProviderRequest`，不重新过闸**。`depth === 0` 直接返回；不限直接返回；否则取名额：
+  - 拿到 → 记进进程内状态（pi 的 agent loop 串行，同一时刻最多一个名额）+ `setStatus(GATE_STATUS_KEY, {op:"acquired"})`，**返回 undefined**（不改 payload）；
+  - 拿到 `null`（超时/中止/目录不可用）→ 什么都不做，直接放行；
+  - 等待期间 → `setStatus(GATE_STATUS_KEY, {op:"wait",held,max})`。
+  - 释放：assistant 的 `message_end`、`agent_end`、`session_shutdown`（任何 reason，包括 reload）三条都调同一个幂等释放函数。`session_start` 里也要 `captureUi(ctx)`：子进程的**第一次**请求发生在任何 tool execute 之前，而 `shared().ui` 平时由 execute 填充。
+- **显示**（复用 #86 的机制）：`{op:"wait",held,max}` → 父侧 `slot_wait` → widget 行 `waiting: slot 2/3`（活动行是尾部截断，这句 17 字符，窄终端也留得住计数）；`{op:"acquired"}` → `slot_clear` → **仅当当前活动就是我们自己写的 `gated` 行时才清空**。与 #86 的 `throttled` 不同：throttled 后面一定有流式正文，而拿到名额后面可能是一段纯静默——不思考的模型首 token 要 10–30 秒，fail-open 的整轮都静默，行上却一直说「在等名额」，那就是在说谎。真实活动已经先到时（请求已开始吐 token）不动它，免得两个写入方打架。它和 retry 退避一样**不进卡片正文**：卡片是会话活动的回放流，等名额没有回放意义。字段防御性校验（`max ≥ 1`、`held` 非负、`held ≤ max`），`(4/2)` 这种自相矛盾行丢弃。
+
+**三条代价（刻意换来的，不是遗漏）**：
+
+1. **名额覆盖一次在飞的请求，工具期不占**：释放挂在 assistant 的 `message_end`（`pi-agent-core/dist/agent-loop.js:325`），它在 `tool_execution_start`（`:352`）**之前**发出——跑 bash、读文件的那段时间不占名额，比「按进程记账」更紧。**但同一请求内的 HTTP 重试与退避不过闸**：`retryProviderRequest` 在 `onPayload` 之后、自带重试与退避（`anthropic-messages.js:522/542`），被 429 的子代理会**占着名额睡觉**。
+2. **天花板是 ≈ N + 根会话数（通常 1），不是硬上限**：每个根会话（交互式）都不参与排队，它自己那一轮永远直接发——同机开两个 pi 就是 N+2；再叠加等超时与按 Esc 放行的短暂溢出。换的是「交互永不被自己派出的子代理拖慢」。
+3. **fail-open、超时与租约**：60s 拿不到名额就放行（可能短暂超限）；排队等待计入 `agent_spawn(timeoutMs)`（`agent_send` 也会被队列拖住）；进程被 `kill -9` 来不及收尾时，名额靠 pid 探活 + 10 分钟租约回收（最坏情况一个死进程的名额会被占满 10 分钟）。
+
+**三条边界事实**：
+
+- **名额池按 `<agentDir>` 分域**，不是整机：两个 `--agent-dir` 不同的实例各有一份池子（各自 `<agentDir>/subagent-slots/`）。
+- **租约必须大于一次请求的最长时长**，否则一个活着的长请求会被当尸体回收（代价是一次短暂超限）。
+- **pid 复用**会让死进程的格子白占到租约到期（风险有界：最多一格、最多一个租约，暂不处理）。
+
 ### 恢复既有会话（2026-10-19）
 
 `agent_spawn(resume: "<session path>", prompt, label)`：子进程用 `--session <path>` 启动（不再是 `--session-dir`），pi 加载那段历史，本次 prompt 在其上继续。
@@ -464,7 +490,7 @@ pi 退出会带走所有子 agent（stdin EOF 级联），但模型不知道：�
 - **schedule / 定时任务**。
 - **worktree 隔离**。
 - **fleet view / conversation viewer**：不渲染子对话流；attach 走 pi 原生 `--session <path>`。
-- **并发上限 / 排队**：多后台 = 多进程，LLM/用户自负其责。
+- **并发上限 / 排队**：只提供「整台机器的请求名额」这一个维度（见「请求并发上限」）；不做按 provider / model 的配额、优先级队列或公平调度。
 - **结果查询工具**：通知一次投递，不做轮询/查询原语。
 - **Windows 支持**：依赖 POSIX 进程与管道语义。
 - **会话删除**：子会话永不删除，供复盘。

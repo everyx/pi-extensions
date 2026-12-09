@@ -23,7 +23,7 @@ Pi has no built‑in sub‑agents. So heavy, parallel, or context‑heavy work c
 - **Persistent on demand** — spawn with `persistent: true` and the child stays resident after completion: idle at zero tokens, ready to be woken by a later `agent_send` for follow‑ups in the same context — or killed by `agent_stop`.
 - **Pi‑native** — rendering, sessions, and attach all reuse pi's own mechanisms; the cards look like built‑in tools because they are.
 - **Inherit or override** — a child inherits your model and thinking level by default; override it per child. A cheap model for recon, a strong one for the build.
-- **No hidden limits** — no token ceiling, no deadline, no concurrency cap by default. An optional `timeoutMs` adds a guardrail when you want one.
+- **No hidden limits** — no token ceiling, no deadline, no concurrency cap by default (set `PI_SUBAGENT_MAX_REQUESTS` to add a request‑slot gate). An optional `timeoutMs` adds a guardrail when you want one.
 - **Reviewable** — every session persists and is never deleted; attach any result with `pi --session <path>`.
 - **Nestable, bounded** — a child is a full pi instance, but it does not delegate further unless you raise `PI_SUBAGENT_MAX_DEPTH`. One level of delegation is the default; deeper trees are a deliberate choice.
 - **Token economy** — the system side stays lean:
@@ -40,7 +40,7 @@ pi-subagent, [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagen
 | Design stance | Minimal primitives | Full framework | Full framework |
 | Tool surface | `agent_spawn` / `agent_stop` / `agent_send` (3) | Claude Code‑style `Agent` / `get_subagent_result` / `steer_subagent` | `subagent` + management/status/control families |
 | Predefined roles | None — defined by prompt | Custom types via `.pi/agents/*.md` (frontmatter) | 8 built‑in (scout / reviewer / worker / oracle…) |
-| Parallelism | Uncap (one process per agent) | Queued, default 4 concurrent | spawn / turn / usage budgets |
+| Parallelism | Uncap by default (one process per agent; optional request slots via `PI_SUBAGENT_MAX_REQUESTS`) | Queued, default 4 concurrent | spawn / turn / usage budgets |
 | Default limits | None (optional `timeoutMs`) | Graceful turn limits | turn / usage budgets |
 | Observability | pi‑native cards + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | Nesting | Opt‑in, depth cap (default 1) | Opt‑in, depth cap | Recursion guard |
@@ -96,6 +96,7 @@ Pi calls `agent_send` to inject a redirecting message into the running agent (de
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | Where sub‑agent session files live; set to relocate. `<agentDir>` follows pi's agent dir (`~/.pi/agent`, or pi's own `PI_CODING_AGENT_DIR`). |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | How deep delegation may go. `1` means the root delegates and its children execute; set `2` or more to let a sub‑agent spawn its own. A session at the cap has no `agent_spawn` tool at all. |
 | `PI_SUBAGENT_USAGE` | on | Master switch for usage accounting, read once when the process starts. Set it to `off` (case‑insensitive) to turn the whole chain off: a child's spend is no longer written into this session, and the footer goes back to the parent's own numbers. |
+| `PI_SUBAGENT_MAX_REQUESTS` | unset (no cap) | Cap on concurrent model requests among the sub‑agents of one agent dir, read once at process start. A positive integer makes extra children wait for a free slot before they send, instead of colliding with the provider's rate limit; unset/`0`/anything unusable means no cap. The slot files live in `<agentDir>/subagent-slots/`, shared by every process using that agent dir; the root (interactive) session never queues, so the real ceiling is N plus its own turn. A waiter gives up after `PI_SUBAGENT_SLOT_WAIT_MS` (default `60000`, floor `100`) and proceeds uncounted; a slot left by a killed process is reclaimed by pid probe or after `PI_SUBAGENT_SLOT_LEASE_MS` (default `600000`, 10 min, floor `1000`). |
 
 The parent also injects `PI_SUBAGENT_AGENT_ID` and `PI_SUBAGENT_DEPTH` into every child — that is how a child knows its id and where it sits. They are not settings; setting them yourself only confuses a session about its own position.
 

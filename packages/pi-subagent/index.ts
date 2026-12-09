@@ -40,7 +40,7 @@ import { Type } from "typebox";
 import { AgentProcess, canDelegate, childEnv, readDepth, resumePathError } from "./agent-process.js";
 import { deliverNotification, finishFailedWake, notifyWake, redeliverReport } from "./completion.js";
 import { TOOL_COPY } from "./copy.js";
-import { MSG_STATUS_KEY } from "./event-interpret.js";
+import { GATE_STATUS_KEY, MSG_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
 import { resolveModel } from "./model.js";
@@ -49,6 +49,20 @@ import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
 import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
 import { renderNotification } from "./render.js";
+import {
+	acquireSlot,
+	DEFAULT_LEASE_MS,
+	DEFAULT_WAIT_MS,
+	MAX_REQUESTS_ENV,
+	MIN_LEASE_MS,
+	MIN_WAIT_MS,
+	readMaxRequests,
+	readMs,
+	SLOT_LEASE_ENV,
+	SLOT_WAIT_ENV,
+	type SlotLease,
+	slotsDir,
+} from "./request-slots.js";
 import { resolveSpawnId, writeIdentity } from "./session-identity.js";
 import { finishWhenDrained, runSpawnSession, type SpawnOutcome } from "./spawn-session.js";
 import { ownedByConversation, readState, type StatusSink, type SubagentState, shared, writeState } from "./state.js";
@@ -94,6 +108,19 @@ const MY_DEPTH = readDepth(process.env.PI_SUBAGENT_DEPTH);
  *  executes — a child that re-delegates turns one task into an unbounded tree
  *  nobody is watching. Raise it deliberately with PI_SUBAGENT_MAX_DEPTH. */
 const MAX_DEPTH = readDepth(process.env.PI_SUBAGENT_MAX_DEPTH, 1);
+
+// ─── Request slots (request-slots.ts) ─────────────────
+
+/** The shared cap on concurrent model requests per agent dir; undefined =
+ *  uncapped. Only child processes take a slot — see the before_provider_request
+ *  handler. */
+const GATE_MAX = readMaxRequests(process.env[MAX_REQUESTS_ENV]);
+/** How long a queued child waits before it proceeds uncounted (fail-open).
+ *  Floored (request-slots.ts): `0` would be a silent off switch. */
+const GATE_WAIT_MS = readMs(process.env[SLOT_WAIT_ENV], DEFAULT_WAIT_MS, MIN_WAIT_MS);
+/** A slot file older than this is presumed to belong to a dead process. Floored:
+ *  `0` would make every live slot instantly reclaimable. */
+const GATE_LEASE_MS = readMs(process.env[SLOT_LEASE_ENV], DEFAULT_LEASE_MS, MIN_LEASE_MS);
 
 /** How long to let pi hand settle-time messages to the model before deciding a
  *  report was lost — long enough for a queued delivery to land and settle its
@@ -985,11 +1012,74 @@ export default function (pi: ExtensionAPI) {
 	// ── Notification card (user side) ───────────────────
 	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderNotification);
 
+	// ── Request slots: one cap on concurrent model requests per agent dir ──
+	//
+	// Every sub-agent is its own pi process with a serial agent loop, so the
+	// cap is "how many processes may have a request in flight" (SPEC: 请求并发上限
+	// （issue #85 的降级版）). The slot is taken in before_provider_request —
+	// every provider api module in pi-ai awaits it before its HTTP call — so a
+	// queued child waits with its task instead of hitting the provider's limit
+	// and failing. An HTTP retry *inside* one request goes through
+	// retryProviderRequest and does not re-run the hook: that child sleeps in
+	// the retry while still holding its slot.
+	//
+	// Two deliberate edges: the root session never takes a slot (an
+	// interactive turn must never queue behind agents it spawned), and a
+	// waiter that gets nothing proceeds anyway (fail-open — a limiter must not
+	// be able to stop work forever).
+	let requestSlot: SlotLease | null = null;
+
+	/** Idempotent: every terminal path calls it, whichever gets there first. */
+	const releaseRequestSlot = (): void => {
+		requestSlot?.release();
+		requestSlot = null;
+	};
+
+	pi.on("before_provider_request", async (_event, ctx) => {
+		if (MY_DEPTH === 0 || GATE_MAX === undefined) return undefined;
+		// A retry (pi's agent-level one, which re-runs the request through this
+		// hook) can arrive while the slot is still ours: the slot covers the whole
+		// request, not one HTTP call, so re-acquiring would deadlock on our own
+		// file.
+		if (requestSlot) return undefined;
+
+		const lease = await acquireSlot({
+			dir: slotsDir(),
+			max: GATE_MAX,
+			waitMs: GATE_WAIT_MS,
+			leaseMs: GATE_LEASE_MS,
+			// Esc while queued aborts the wait: the user's interrupt beats the
+			// throttle, and the request then goes out uncounted (fail-open).
+			signal: ctx.signal,
+			onWait: (held, max) => {
+				shared().ui?.setStatus(GATE_STATUS_KEY, JSON.stringify({ op: "wait", held, max }));
+			},
+		});
+		// null = out of time, aborted, or an unusable directory: proceed
+		// uncounted. A limiter that can refuse forever is worse than one that
+		// occasionally lets one extra request through.
+		if (!lease) return undefined;
+		requestSlot = lease;
+		// The row leaves the queue and starts its request; no numbers to carry.
+		shared().ui?.setStatus(GATE_STATUS_KEY, JSON.stringify({ op: "acquired" }));
+		return undefined;
+	});
+
 	// The card lands only when pi hands the queued message to the model —
 	// that message event IS the card appearing, so it settles the queued report
 	// line (pending.ts). Until then the line is the only trace of the result.
 	pi.on("message_end", async (event) => {
 		shared().pending?.settle(event.message);
+		// An assistant message closes the request that produced it: the slot is
+		// done for now, and the next request takes it again in
+		// before_provider_request (one process runs one request at a time).
+		if (event.message.role === "assistant") releaseRequestSlot();
+	});
+
+	// A run that ends — normally, aborted, or failed — has no request in flight;
+	// releasing here covers the paths where no assistant message_end arrives.
+	pi.on("agent_end", async () => {
+		releaseRequestSlot();
 	});
 
 	// A report that never landed gets another chance. pi settles a run only
@@ -1030,6 +1120,11 @@ export default function (pi: ExtensionAPI) {
 	// why state.ts parks them on globalThis. Here we detach; the successor
 	// adopts on session_start(reason "reload").
 	pi.on("session_start", async (event, ctx) => {
+		// A child takes its first request slot BEFORE any tool execute, so the
+		// child→parent status channel must already be warm: setStatus is the only
+		// way the row can say "waiting for a slot" (state.ts explains why `ui`
+		// lives on the shared state rather than in this closure).
+		captureUi(ctx);
 		// Every session start arms exactly one sweep: the first one of a process,
 		// the one of a session switch (new/resume/fork), and the reload's
 		// successor (whose departing instance cleared the handle). The guard inside
@@ -1060,6 +1155,10 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Cleanup on exit ─────────────────────────────────
 	pi.on("session_shutdown", async (event) => {
+		// Whatever ends the session — quit, a switch, or a reload — this process's
+		// slot goes back to the pool NOW: the next instance has its own binding,
+		// and a leftover file would only wait out the lease.
+		releaseRequestSlot();
 		// Both branches end this conversation's sweep: a reload hands the state to
 		// a successor that arms its own (or none, when accounting is off), and any
 		// other reason ends the agents the sweep was billing.

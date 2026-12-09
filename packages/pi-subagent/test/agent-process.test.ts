@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AgentProcess, type AgentProcessOptions } from "../agent-process.js";
-import type { AgentActivity } from "../event-interpret.js";
+import { type AgentActivity, GATE_STATUS_KEY } from "../event-interpret.js";
 import type { RpcClientOptions } from "../rpc-client.js";
 import { clearState, readState, writeState } from "../state.js";
 import { resetUsageSwitch } from "../usage-accounting.js";
@@ -151,6 +151,10 @@ class FakeClient {
 			toolCall?: { id?: unknown; name?: unknown; arguments?: unknown };
 		};
 		messages?: Array<{ role?: string; stopReason?: string; errorMessage?: unknown; content?: unknown[] }>;
+		/** extension_ui_request setStatus payload (in-tree telemetry keys). */
+		method?: string;
+		statusKey?: string;
+		statusText?: string;
 		message?: {
 			content?: Array<{
 				type?: string;
@@ -474,7 +478,7 @@ describe("AgentProcess — latest activity", () => {
 	it("shows a retry wait while pi is backing off, and drops it on the next real activity", () => {
 		// pi emits auto_retry_start BEFORE the sleep, so this is the only signal
 		// that says "waiting" rather than "stuck".
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		fake.emitEvent({
@@ -498,8 +502,51 @@ describe("AgentProcess — latest activity", () => {
 		assert.deepEqual(agent.getLatestActivity(), { kind: "text", text: "back" });
 	});
 
+	it("shows a request-slot wait, and `acquired` takes that row back down", () => {
+		const events: Array<AgentActivity | undefined> = [];
+		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
+
+		fake.emitEvent({
+			type: "extension_ui_request",
+			method: "setStatus",
+			statusKey: GATE_STATUS_KEY,
+			statusText: JSON.stringify({ op: "wait", held: 2, max: 3 }),
+		});
+
+		const gated = { kind: "gated", held: 2, max: 3 };
+		assert.deepEqual(events, [gated], "the widget row is told how crowded the queue is");
+		assert.deepEqual(agent.getLatestActivity(), gated);
+		// NOT a card event: a wait this machine imposed is not a step of the session.
+		assert.deepEqual(agent.getEvents(), []);
+
+		// The slot was granted but no token has arrived yet (a model that does not
+		// think can be silent for 10–30s, and a fail-open turn is silent all the
+		// way): the row has to stop claiming it is still queued.
+		fake.emitEvent({
+			type: "extension_ui_request",
+			method: "setStatus",
+			statusKey: GATE_STATUS_KEY,
+			statusText: JSON.stringify({ op: "acquired" }),
+		});
+		assert.deepEqual(events, [gated, undefined], "the row is retracted, not replaced by a fake activity");
+		assert.deepEqual(agent.getLatestActivity(), undefined);
+	});
+
+	it("leaves a row alone when real activity beat `acquired` to it", () => {
+		const { agent, fake } = makeAgent({ cwd: "/tmp" });
+		fake.emitEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
+		fake.emitEvent({
+			type: "extension_ui_request",
+			method: "setStatus",
+			statusKey: GATE_STATUS_KEY,
+			statusText: JSON.stringify({ op: "acquired" }),
+		});
+		// Only the row we ourselves wrote is ours to clear (issue #86's rule).
+		assert.deepEqual(agent.getLatestActivity(), { kind: "text", text: "hi" });
+	});
+
 	it("fires onActivityChange for thinking and tool transitions", async () => {
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		fake.emitEvent({
@@ -522,7 +569,7 @@ describe("AgentProcess — latest activity", () => {
 	});
 
 	it("records every tool call and collapses consecutive thinking", async () => {
-		const events: AgentActivity[] = [];
+		const events: Array<AgentActivity | undefined> = [];
 		const { agent, fake } = makeAgent({ cwd: "/tmp", onActivityChange: (a) => events.push(a) });
 
 		// Two thinking_delta deltas → one thinking marker (dedup).

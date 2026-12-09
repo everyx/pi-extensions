@@ -52,6 +52,11 @@ describe("activityToRows — pure data (width clipping lives in the widget rende
 		const rows = activityToRows({ kind: "throttled", attempt: 1, maxAttempts: 3, delayMs: 2000, reason: "" });
 		assert.equal(rows[0]?.content, "retry 1/3 in 2s");
 	});
+
+	it("renders a request-slot wait with the queue depth (waiting, not working)", () => {
+		const rows = activityToRows({ kind: "gated", held: 2, max: 3 });
+		assert.deepEqual(rows, [{ style: "thinking", content: "waiting: slot 2/3" }]);
+	});
 });
 
 describe("render — a long retry reason must not eat the head", () => {

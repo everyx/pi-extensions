@@ -10,7 +10,13 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { type AgentEvent, interpretEvent, MSG_STATUS_KEY, TREE_STATUS_KEY } from "../event-interpret.js";
+import {
+	type AgentEvent,
+	GATE_STATUS_KEY,
+	interpretEvent,
+	MSG_STATUS_KEY,
+	TREE_STATUS_KEY,
+} from "../event-interpret.js";
 
 function expect(raw: Record<string, unknown>): AgentEvent[] {
 	return interpretEvent({ type: "x", ...raw });
@@ -378,5 +384,49 @@ describe("tree telemetry events (TREE_STATUS_KEY)", () => {
 		assert.deepEqual(treeEvent({ op: "add", label: "t", startedAt: 1, depth: 1, status: "running" }), []);
 		assert.deepEqual(treeEvent({ op: "activity", id: "n1", activity: { kind: "weird" } }), []);
 		assert.deepEqual(treeEvent("{not json"), []);
+	});
+});
+
+/** One of our reserved setStatus payloads (child → parent telemetry). */
+function gate(payload: unknown): AgentEvent[] {
+	return interpretEvent({
+		type: "extension_ui_request",
+		method: "setStatus",
+		statusKey: GATE_STATUS_KEY,
+		statusText: typeof payload === "string" ? payload : JSON.stringify(payload),
+	});
+}
+
+describe("interpretEvent — request-slot gating (child → parent)", () => {
+	it("maps a wait to slot_wait with its numbers", () => {
+		assert.deepEqual(gate({ op: "wait", held: 2, max: 3 }), [{ type: "slot_wait", held: 2, max: 3 }]);
+		// Zero held is legal: every slot is free and this poll just missed.
+		assert.deepEqual(gate({ op: "wait", held: 0, max: 1 }), [{ type: "slot_wait", held: 0, max: 1 }]);
+	});
+
+	it("maps acquired to slot_clear", () => {
+		assert.deepEqual(gate({ op: "acquired" }), [{ type: "slot_clear" }]);
+	});
+
+	it("rejects malformed wait payloads (a row that says (4/2) is garbage)", () => {
+		assert.deepEqual(gate({ op: "wait", max: 3 }), []);
+		assert.deepEqual(gate({ op: "wait", held: 2 }), []);
+		assert.deepEqual(gate({ op: "wait", held: 4, max: 2 }), []);
+		assert.deepEqual(gate({ op: "wait", held: -1, max: 2 }), []);
+		assert.deepEqual(gate({ op: "wait", held: 1, max: 0 }), []);
+		assert.deepEqual(gate({ op: "nope" }), []);
+		assert.deepEqual(gate("{oops"), []);
+	});
+
+	it("does not touch other keys", () => {
+		assert.deepEqual(
+			interpretEvent({
+				type: "extension_ui_request",
+				method: "setStatus",
+				statusKey: "other",
+				statusText: JSON.stringify({ op: "wait", held: 1, max: 2 }),
+			}),
+			[],
+		);
 	});
 });

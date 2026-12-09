@@ -21,6 +21,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentTreeEvent } from "./event-interpret.js";
 import { type AgentActivity, interpretEvent } from "./event-interpret.js";
 import type { AgentMessage, RpcCommand, RpcEvent } from "./protocol.js";
+import { parseDigits } from "./request-slots.js";
 import { RpcClient, type RpcClientOptions } from "./rpc-client.js";
 import { readState } from "./state.js";
 import type { RenderEvent } from "./types.js";
@@ -112,16 +113,11 @@ export type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopp
 /** A depth from the environment: the fallback when unset, blank, or
  *  malformed — never NaN (a NaN cap would silently grant or deny delegation
  *  for a whole session), and never 0 for an empty string (`Number("")` is 0,
- *  which would quietly lock delegation out).
- *
- *  Decimal only: `Number` would also read `0x10` as 16 and `1e2` as 100, and a
- *  configuration value that means something other than what it looks like is
- *  worse than one that is rejected. */
+ *  which would quietly lock delegation out). Digits-only parsing is shared with
+ *  the request cap and its timeouts (request-slots.ts); the default and the "0
+ *  is legal" floor are this reader's own. */
 export function readDepth(raw: string | undefined, fallback = 0): number {
-	const text = raw?.trim();
-	if (!text || !/^\d+$/.test(text)) return fallback;
-	const n = Number(text);
-	return Number.isSafeInteger(n) ? n : fallback;
+	return parseDigits(raw) ?? fallback;
 }
 
 /** Whether a session at `depth` may delegate at all. A child at the cap gets
@@ -183,8 +179,9 @@ export interface AgentProcessOptions {
 	abortSettleGraceMs?: number;
 	/** Streamed assistant text deltas (rpc message_update/text_delta) — for live tool-card output. */
 	onDelta?: (delta: string) => void;
-	/** Thinking/tool activity transitions (no text delta involved) — for live tool-card rows. */
-	onActivityChange?: (activity: AgentActivity) => void;
+	/** Thinking/tool activity transitions (no text delta involved) — for live tool-card rows.
+	 *  `undefined` retracts a transient wait row (see the slot_clear case). */
+	onActivityChange?: (activity: AgentActivity | undefined) => void;
 	/** In-tree message received from this child (extension_ui_request under the reserved key). */
 	onMessage?: (message: AgentMessage) => void;
 	/** Tree telemetry from this child's own spawns (extension_ui_request, tree key) — forward or apply. */
@@ -716,7 +713,7 @@ export class AgentProcess {
 	// ── Internal ───────────────────────────────────────────
 
 	private readonly onDelta: ((delta: string) => void) | undefined;
-	private readonly onActivityChange: ((activity: AgentActivity) => void) | undefined;
+	private readonly onActivityChange: ((activity: AgentActivity | undefined) => void) | undefined;
 	private readonly onMessage: ((message: AgentMessage) => void) | undefined;
 	private readonly onTreeEvent: ((event: AgentTreeEvent) => void) | undefined;
 	private readonly onIdle: ((outcome: "completed" | "failed") => void) | undefined;
@@ -778,6 +775,26 @@ export class AgentProcess {
 					// why this is the latest activity and never a card event.
 					this.latestActivity = ev.activity;
 					this.onActivityChange?.(ev.activity);
+					break;
+				case "slot_wait": {
+					// Queued behind the shared request cap (request-slots.ts): one
+					// more kind of waiting, same surface and same rule as the retry above.
+					const activity: AgentActivity = { kind: "gated", held: ev.held, max: ev.max };
+					this.latestActivity = activity;
+					this.onActivityChange?.(activity);
+					break;
+				}
+				case "slot_clear":
+					// Only clear the row we ourselves wrote. By the time the grant lands, real
+					// activity may already be streaming (the request got its slot and spoke),
+					// and a reset would be a second writer racing it (issue #86). But when
+					// nothing follows, the row would otherwise claim "waiting" for a request
+					// that is already in flight — a model that does not think emits its first
+					// token 10–30s in, and a fail-open turn is silent the whole way.
+					if (this.latestActivity?.kind === "gated") {
+						this.latestActivity = null;
+						this.onActivityChange?.(undefined);
+					}
 					break;
 				case "agent_failed":
 					this.agentError = ev.error;

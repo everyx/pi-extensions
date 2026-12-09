@@ -24,8 +24,9 @@ import type { WidgetResult } from "@everyx/pi-ui/widget.js";
 import type { AgentMessage, RpcEvent } from "./protocol.js";
 
 /**
- * One unit of sub-agent activity — thinking, streamed text, a tool call, or a
- * wait for the model API to accept a retry.
+ * One unit of sub-agent activity — thinking, streamed text, a tool call, a
+ * wait for the model API to accept a retry, or a wait for a slot of its agent
+ * dir's request cap.
  * Produced here (the semantic layer), consumed by AgentProcess as the event
  * fold and the widget excerpt; consumers decide how to display it (the card
  * body rows in views.ts assemble the "name: args" label).
@@ -34,13 +35,15 @@ import type { AgentMessage, RpcEvent } from "./protocol.js";
  * "what is this agent doing right now" (waiting, not computing), which is
  * exactly what the widget's activity line claims. It is not a card event —
  * the card body is a replayable activity stream, and a backoff wait has no
- * replay meaning (issue #86).
+ * replay meaning (issue #86). `gated` follows the same rule for the same
+ * reason: it is a wait this machine imposed, not a step of the session.
  */
 export type AgentActivity =
 	| { kind: "thinking"; text: string }
 	| { kind: "text"; text: string }
 	| { kind: "tool"; name: string; args: string; id?: string }
-	| { kind: "throttled"; attempt: number; maxAttempts: number; delayMs: number; reason: string };
+	| { kind: "throttled"; attempt: number; maxAttempts: number; delayMs: number; reason: string }
+	| { kind: "gated"; held: number; max: number };
 
 /** Closed union of interpreted events — the domain vocabulary. */
 export type AgentEvent =
@@ -49,6 +52,8 @@ export type AgentEvent =
 	| { type: "tool_call"; activity: Extract<AgentActivity, { kind: "tool" }> }
 	| { type: "text_delta"; delta: string }
 	| { type: "throttled"; activity: Extract<AgentActivity, { kind: "throttled" }> }
+	| { type: "slot_wait"; held: number; max: number }
+	| { type: "slot_clear" }
 	| { type: "agent_failed"; error: string }
 	| { type: "agent_msg"; message: AgentMessage }
 	| { type: "agent_tree"; event: AgentTreeEvent };
@@ -58,6 +63,9 @@ export const MSG_STATUS_KEY = "pi-subagent-msg";
 
 /** Status key that carries tree telemetry over extension_ui_request. */
 export const TREE_STATUS_KEY = "pi-subagent-tree";
+
+/** Status key that carries request-slot gating (child → parent, request-slots.ts). */
+export const GATE_STATUS_KEY = "pi-subagent-gate";
 
 /**
  * Tree telemetry — one hop of the spawn tree reporting a nested agent's state
@@ -207,6 +215,27 @@ export function interpretEvent(raw: RpcEvent): AgentEvent[] {
 			}
 			return [];
 		}
+		// Request-slot gating: the child was queued behind the shared cap
+		// (request-slots.ts) and says so, so its row can too. `acquired` carries no
+		// numbers — the next real activity is the cleanup mechanism (same rule as
+		// the retry wait above).
+		if (raw.method === "setStatus" && raw.statusKey === GATE_STATUS_KEY) {
+			try {
+				const parsed = JSON.parse(raw.statusText) as { op?: unknown; held?: unknown; max?: unknown };
+				if (parsed.op === "acquired") return [{ type: "slot_clear" }];
+				if (parsed.op === "wait") {
+					const held = parsed.held;
+					const max = parsed.max;
+					// Defensive: a row that says `(4/2)` is garbage whatever produced it,
+					// and this layer already rejects invented numbers.
+					if (!isCount(max) || !isNonNegativeNumber(held) || held > max) return [];
+					return [{ type: "slot_wait", held, max }];
+				}
+			} catch {
+				/* malformed payload — ignore */
+			}
+			return [];
+		}
 		// Tree telemetry: same transport, own reserved key, validated per-op.
 		if (raw.method === "setStatus" && raw.statusKey === TREE_STATUS_KEY) {
 			try {
@@ -321,6 +350,10 @@ function isActivity(value: unknown): value is AgentActivity {
 			isNonNegativeNumber(v.delayMs) &&
 			typeof v.reason === "string"
 		);
+	}
+	// Forwarded slot waits (a nested agent queued behind the machine cap).
+	if (v.kind === "gated") {
+		return isCount(v.max) && isNonNegativeNumber(v.held) && v.held <= v.max;
 	}
 	return false;
 }

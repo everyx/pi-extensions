@@ -23,7 +23,7 @@ Pi 没有内置 sub-agent。于是重活、并行的活、吃上下文的活，�
 - **按需常驻** — `agent_spawn(persistent: true)` 后，子 agent 完成后进程驻留 idle（零 token）；之后随时 `agent_send` 唤醒、在同一上下文继续追问，或 `agent_stop` 结束。
 - **Pi 原生** — 渲染、会话、attach 全复用 pi 自己的机制；卡片看起来像内置工具——因为它们就是。
 - **继承或覆盖** — 子 agent 默认继承你的模型与推理强度，也可逐个覆盖。便宜模型做侦察，强模型做实现。
-- **无隐藏限制** — 默认无 token 上限、无超时、无并发上限。需要时用可选 `timeoutMs` 加一道护栏。
+- **无隐藏限制** — 默认无 token 上限、无超时、无并发上限（可用 `PI_SUBAGENT_MAX_REQUESTS` 加一道请求名额）。需要时用可选 `timeoutMs` 加一道护栏。
 - **可复盘** — 每个会话持久化、永不删除；任何结果都能 `pi --session <path>` 回看。
 - **可嵌套、有上限** — 子 agent 是完整 pi 实例，但默认不再往下派；要开更深用 `PI_SUBAGENT_MAX_DEPTH`。默认就一层：根派活，子执行；更深的树是刻意的选择。
 - **Token 经济** — 系统侧保持克制：
@@ -40,7 +40,7 @@ pi-subagent 与 [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-suba
 | 设计姿态 | 最小原语 | 全功能框架 | 全功能框架 |
 | 工具面 | `agent_spawn` / `agent_stop` / `agent_send`（3 个） | Claude Code 风格 `Agent` / `get_subagent_result` / `steer_subagent` | `subagent` + 管理/状态/控制工具族 |
 | 预定义角色 | 无——由 prompt 定义 | 自定义类型 `.pi/agents/*.md`（frontmatter） | 8 个内置（scout / reviewer / worker / oracle…） |
-| 并行 | 无并发上限（一 agent 一进程） | 队列，默认并发 4 | 有 spawn / turn / usage budget |
+| 并行 | 默认不限（一 agent 一进程；可选 `PI_SUBAGENT_MAX_REQUESTS` 请求名额） | 队列，默认并发 4 | 有 spawn / turn / usage budget |
 | 默认限制 | 无（可选 `timeoutMs`） | graceful turn limits | turn / usage budget |
 | 可观测性 | pi 原生卡片 + widget + `pi --session` | FleetView + conversation viewer | FleetView inspector + fleet |
 | 嵌套 | opt‑in，有深度上限（默认 1） | opt‑in、有深度上限 | recursion guard |
@@ -96,6 +96,7 @@ Pi 调用 `agent_send` 向运行中的 agent 注入重定向消息（当前 turn
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | 子 agent 会话存放目录；设置可迁移位置。`<agentDir>` 为 pi 的 agent 目录（默认 `~/.pi/agent`，遵循 pi 的 `PI_CODING_AGENT_DIR`）。 |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | 委派最多能到几层。`1` = 根派活、子执行；设 `2` 或更大才允许子 agent 再派。到了上限的会话根本没有 `agent_spawn` 工具。 |
 | `PI_SUBAGENT_USAGE` | 开启 | 记账总开关，进程启动时读一次。设 `off`（不分大小写）则整条链路关闭：子代理的花费不再记进本会话，footer 只剩父会话自己的账。 |
+| `PI_SUBAGENT_MAX_REQUESTS` | 未设（不限） | 同一个 agent dir 下子代理的模型请求并发上限，进程启动时读一次。正整数生效：超出的子代理在发请求前排队等一个名额，而不是撞上 provider 的限流；未设 / `0` / 非法值 = 不限。名额文件在 `<agentDir>/subagent-slots/`，使用该 agent dir 的进程共享；根会话（交互式）不排队，真实上限是 N 再加它自己那一轮。等待方超过 `PI_SUBAGENT_SLOT_WAIT_MS`（默认 `60000`，下限 `100`）就放弃排队直接放行，被 kill 掉留下的名额靠 pid 探活或 `PI_SUBAGENT_SLOT_LEASE_MS`（默认 `600000`，10 分钟，下限 `1000`）回收。 |
 
 父进程还会给每个子进程注入 `PI_SUBAGENT_AGENT_ID` 和 `PI_SUBAGENT_DEPTH` —— 子进程靠它们知道自己的 id 和所处位置。这两个不是设置项；自己设只会让会话对自己的位置产生错误认知。
 

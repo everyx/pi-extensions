@@ -76,6 +76,21 @@ describe("createLiveChannels — 实时输出落到哪些显示面", () => {
 		assert.deepEqual(c.calls, ["card:activity:tool"], "text 由 onDelta 送，卡片不重复");
 	});
 
+	it("两种等待都不进卡片正文（回放流没有等待的意义）", () => {
+		const s = surfaces();
+		const c = card();
+		const live = createLiveChannels({ surfaces: s.surfaces, card: c.sink });
+
+		const waits = [
+			{ kind: "throttled", attempt: 1, maxAttempts: 3, delayMs: 2000, reason: "429" },
+			{ kind: "gated", held: 2, max: 3 },
+		] as const;
+		for (const wait of waits) live.onActivity(agent(wait), wait);
+
+		assert.deepEqual(s.calls, ["widget:a1:throttled", "tree:a1", "widget:a1:gated", "tree:a1"]);
+		assert.deepEqual(c.calls, [], "等待是瞬时状态，卡片是会话活动的回放流");
+	});
+
 	it("widget 每次现取：构造时还没有、后来才建出来，后续更新要到位", () => {
 		const calls: string[] = [];
 		let widget: { updateActivity(id: string, a: AgentActivity | undefined): void } | undefined;
