@@ -20,7 +20,7 @@ const WIDGET_KEY = "pi-ui-status";
 // 3 columns: ` ⠋ ` — content aligns with the @name title start (1 + glyph 1 + space).
 export const EXCERPT_INDENT = "   ";
 
-export type WidgetStatus = "running" | "idle" | "stopped" | "done" | "failed";
+export type WidgetStatus = "queued" | "running" | "idle" | "stopped" | "done" | "failed";
 
 /** How a tracked item ended — feeds the lifetime progress meta (`done n/total …`). */
 export type WidgetResult = "done" | "failed" | "stopped";
@@ -30,6 +30,7 @@ export interface CounterCounts {
 	done: number;
 	total: number;
 	running?: number;
+	queued?: number;
 	idle?: number;
 	failed?: number;
 	stopped?: number;
@@ -49,13 +50,19 @@ export interface CounterPart {
 export function counterParts(c: CounterCounts): CounterPart[] {
 	const parts: CounterPart[] = [{ text: `done ${c.done}/${c.total}`, tone: "normal" }];
 	if (c.running) parts.push({ text: `${c.running} running`, tone: "normal" });
+	// After running: a queue is the next thing a glance needs (a full pool is why
+	// nothing else is moving), and a waiting row is alive — not "not yet started"
+	// in the sense idle means.
+	if (c.queued) parts.push({ text: `${c.queued} queued`, tone: "normal" });
 	if (c.idle) parts.push({ text: `${c.idle} idle`, tone: "normal" });
 	if (c.failed) parts.push({ text: `${c.failed} failed`, tone: "error" });
 	if (c.stopped) parts.push({ text: `${c.stopped} stopped`, tone: "normal" });
 	return parts;
 }
 
-/** Map a terminal widget status to the result it implies (tick cleanup). */
+/** Map a terminal widget status to the result it implies (tick cleanup).
+ *  `queued` and `idle` are not terminal: a waiting row is alive (it just has
+ *  no work yet), and a resident one stays addressable. */
 function statusToResult(status: WidgetStatus): WidgetResult | undefined {
 	if (status === "done") return "done";
 	if (status === "failed") return "failed";
@@ -110,6 +117,12 @@ export function renderWidgetItemLine(item: WidgetItem, theme: Theme, spinner: Sp
 		// uniformly with the other status glyphs (⠋✓✗■).
 		status = theme.fg("muted", "\u2016");
 		meta = "";
+	} else if (item.status === "queued") {
+		// Waiting for a quota slot: not working, so no spinner and no elapsed
+		// time — an hourglass and the word itself. The queue position rides in
+		// the activity row (item.rows), because it is the part that moves.
+		status = theme.fg("muted", "\u29d7");
+		meta = "(queued)";
 	} else {
 		status = theme.fg("success", "\u2713");
 		meta = "(done)";
@@ -217,6 +230,19 @@ export class StatusWidget {
 		const row = this.rows.get(id);
 		if (!row) return;
 		row.item = { ...row.item, status };
+		this.reconcile();
+		this.tui?.requestRender();
+	}
+
+	/**
+	 * Flip a row to running AND restart its elapsed clock. A queued row was
+	 * added before the work began, so keeping the old start time would show the
+	 * queue wait as run time (and the animation clock would count it).
+	 */
+	start(id: string, startedAt: number): void {
+		const row = this.rows.get(id);
+		if (!row) return;
+		row.item = { ...row.item, status: "running", startedAt };
 		this.reconcile();
 		this.tui?.requestRender();
 	}
@@ -359,11 +385,13 @@ export class StatusWidget {
 	private metaLine(theme: Theme): string {
 		if (this.total === 0) return "";
 		const running = [...this.rows.values()].filter((r) => r.item.status === "running").length;
+		const queued = [...this.rows.values()].filter((r) => r.item.status === "queued").length;
 		const idle = [...this.rows.values()].filter((r) => r.item.status === "idle").length;
 		const parts = counterParts({
 			done: this.done,
 			total: this.total,
 			running,
+			queued,
 			idle,
 			failed: this.failed,
 			stopped: this.stopped,
@@ -417,10 +445,10 @@ export class StatusWidget {
 		const rows = [...this.rows.values()];
 		if (rows.length > this.maxLines) {
 			// Swarm mode: show the live (running) and abnormal (failed) rows
-			// first, fold the rest into a counter line — a glance must answer
-			// "how many are working / did any fail" without scrolling.
+			// first, then the ones still waiting for a slot; "idle" is last —
+			// a resident with nothing to do is the least urgent thing to see.
 			const priority = (s: WidgetStatus) =>
-				s === "running" ? 0 : s === "failed" ? 1 : s === "stopped" ? 2 : s === "idle" ? 3 : 4;
+				s === "running" ? 0 : s === "failed" ? 1 : s === "stopped" ? 2 : s === "queued" ? 3 : s === "idle" ? 4 : 5;
 			const sorted = [...rows].sort((a, b) => priority(a.item.status) - priority(b.item.status));
 			for (const row of sorted.slice(0, this.maxLines)) {
 				lines.push(...renderWidgetItemLine(row.item, theme, row.spinner, width));
@@ -429,9 +457,11 @@ export class StatusWidget {
 			const restRunning = rest.filter((r) => r.item.status === "running").length;
 			const restFailed = rest.filter((r) => r.item.status === "failed").length;
 			const restIdle = rest.filter((r) => r.item.status === "idle").length;
+			const restQueued = rest.filter((r) => r.item.status === "queued").length;
 			const restParts: string[] = [`+${rest.length} more`];
 			if (restRunning) restParts.push(`${restRunning} running`);
 			if (restFailed) restParts.push(theme.fg("error", `${restFailed} failed`));
+			if (restQueued) restParts.push(`${restQueued} queued`);
 			if (restIdle) restParts.push(`${restIdle} idle`);
 			lines.push(` ${theme.fg("muted", `\u2026 ${restParts.join(" · ")}`)}`);
 		} else {

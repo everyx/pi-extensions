@@ -41,9 +41,10 @@ const item = (id: string): WidgetItem => ({ id, title: `t${id}`, startedAt: 0, s
 
 describe("counterParts (shared counter vocabulary)", () => {
 	it("emits the full segment list, failed carrying the error tone", () => {
-		assert.deepEqual(counterParts({ done: 1, total: 3, running: 1, idle: 1, failed: 1, stopped: 1 }), [
-			{ text: "done 1/3", tone: "normal" },
+		assert.deepEqual(counterParts({ done: 1, total: 4, running: 1, queued: 1, idle: 1, failed: 1, stopped: 1 }), [
+			{ text: "done 1/4", tone: "normal" },
 			{ text: "1 running", tone: "normal" },
+			{ text: "1 queued", tone: "normal" },
 			{ text: "1 idle", tone: "normal" },
 			{ text: "1 failed", tone: "error" },
 			{ text: "1 stopped", tone: "normal" },
@@ -171,12 +172,117 @@ describe("StatusWidget progress meta", () => {
 		w.dispose();
 	});
 
+	it("swarm mode: a waiting row outranks an idle one (idle is folded first)", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents", 2);
+		const lines = capture(ui);
+		w.add({ id: "a", title: "ta", startedAt: 0, status: "queued" });
+		w.add({ id: "b", title: "tb", startedAt: 0, status: "idle" });
+		w.add({ id: "c", title: "tc", startedAt: 0, status: "idle" });
+		w.add({ id: "d", title: "td", startedAt: 0, status: "running" });
+		const out = lines();
+		assert.ok(
+			out.some((l) => l.includes("ta")),
+			"the row still waiting for a slot is shown before the idle ones",
+		);
+		assert.ok(!out.some((l) => l.includes("tb")), "idle folds first");
+		assert.ok(
+			out.some((l) => l.includes("2 idle")),
+			"the fold line says what was folded",
+		);
+		w.dispose();
+	});
+
 	it("no meta when the widget has no title", () => {
 		const ui = { setWidget: () => {} } as never;
 		const w = new StatusWidget(ui as ExtensionUIContext);
 		const lines = capture(ui);
 		w.add(item("a"));
 		assert.ok(!lines().some((l) => l.includes("/")));
+		w.dispose();
+	});
+});
+
+describe("StatusWidget — queued rows (waiting for a quota slot)", () => {
+	it("renders an hourglass, the word, and the position line — no spinner", () => {
+		const lines = renderWidgetItemLine(
+			{
+				id: "q",
+				title: "q",
+				startedAt: 0,
+				status: "queued",
+				rows: [{ style: "thinking", content: "queued (2 ahead)" }],
+			},
+			theme,
+			new Spinner(),
+		);
+		assert.ok(lines[0]);
+		// No spinner frame: it is not working, and an animated glyph would say it is.
+		assert.match(lines[0] ?? "", /muted:\u29d7/, "hourglass, dim");
+		assert.ok(!(lines[0] ?? "").includes("accent:"), "no spinner colour");
+		assert.match(lines[0] ?? "", /muted: \(queued\)/);
+		assert.match(lines[1] ?? "", /queued \(2 ahead\)/);
+	});
+
+	it("is not a terminal state: the row persists and the counters ignore it", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents");
+		const lines = capture(ui);
+		w.add(item("a"));
+		w.add({
+			id: "q",
+			title: "Q",
+			startedAt: 0,
+			status: "queued",
+			rows: [{ style: "thinking", content: "queued (1 ahead)" }],
+		});
+		assert.ok(
+			lines().some((l) => l.includes("Q")),
+			"queued row persists",
+		);
+		const title = lines().find((l) => l.includes("Agents"));
+		assert.ok(title);
+		// done 0/2 · 1 running · 1 queued — waiting is neither done nor failed,
+		// and `total` counts the row while the queue size is visible at a glance.
+		assert.match(title, /muted:\(done 0\/2 · 1 running · 1 queued\)/);
+		assert.equal(title.includes("failed"), false);
+		w.remove("q", "stopped");
+		const after = lines().find((l) => l.includes("Agents"));
+		assert.ok(after);
+		assert.match(after, /done 0\/2 · 1 running · 1 stopped/, "a canceled wait is a stop, not a completion");
+		w.dispose();
+	});
+
+	it("updateRows rewrites the position when the line moves", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents");
+		const lines = capture(ui);
+		w.add({
+			id: "q",
+			title: "Q",
+			startedAt: 0,
+			status: "queued",
+			rows: [{ style: "thinking", content: "queued (2 ahead)" }],
+		});
+		w.updateRows("q", [{ style: "thinking", content: "queued (1 ahead)" }]);
+		const all = lines().join("\n");
+		assert.match(all, /queued \(1 ahead\)/);
+		assert.equal(all.includes("queued (2 ahead)"), false);
+		w.dispose();
+	});
+
+	it("start() flips to running and restarts the elapsed clock", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents");
+		const lines = capture(ui);
+		// Added an hour ago (as if it had been waiting that long)...
+		w.add({ id: "q", title: "Q", startedAt: Date.now() - 3_600_000, status: "queued" });
+		// ...and admitted now: the row's elapsed time must be the run's, not the wait's.
+		w.start("q", Date.now());
+		const row = lines().find((l) => l.includes("Q"));
+		assert.ok(row);
+		assert.equal(row.includes("queued"), false, "the queue word is gone");
+		assert.ok(!row.includes("60m"), "the queue wait is not the agent's run time");
 		w.dispose();
 	});
 });
