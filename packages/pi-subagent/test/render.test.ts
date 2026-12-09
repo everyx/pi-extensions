@@ -55,6 +55,7 @@ test("notification header carries the status icon", () => {
 	const ok = renderNotification(
 		{
 			details: {
+				report_id: "a1:1",
 				status: "completed",
 				agent_id: "a1",
 				label: "research db schema",
@@ -72,6 +73,7 @@ test("notification header carries the status icon", () => {
 	const failed = renderNotification(
 		{
 			details: {
+				report_id: "a1:2",
 				status: "failed",
 				agent_id: "a1",
 				label: "research db schema",
@@ -87,6 +89,7 @@ test("notification header carries the status icon", () => {
 	const stopped = renderNotification(
 		{
 			details: {
+				report_id: "a1:3",
 				status: "stopped",
 				agent_id: "a1",
 				label: "slow query probe",
@@ -121,7 +124,7 @@ test("notification shell wears pi's custom-message background, never a tool box 
 		// Box applies its background while rendering, so the card must be drawn.
 		renderText(
 			renderNotification(
-				{ details: { status, agent_id: "a1", label: "x", result: "r", usage: {} } },
+				{ details: { report_id: "a1:4", status, agent_id: "a1", label: "x", result: "r", usage: {} } },
 				{ expanded: false },
 				t,
 			),

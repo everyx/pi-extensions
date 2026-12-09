@@ -9,6 +9,7 @@
  * the shape has a single producer, so it cannot drift by hand.
  */
 
+import { randomUUID } from "node:crypto";
 import { type ExtensionAPI, truncateTail } from "@earendil-works/pi-coding-agent";
 import { stashOverflow, truncationMarker } from "@everyx/pi-ui/context.js";
 import type { AgentCompletion } from "./agent-process.js";
@@ -52,9 +53,32 @@ export interface NotificationAgent {
 	persistent?: boolean;
 }
 
+/** A report's identity: unique per delivery, stable across its retries, and
+ *  never shown to the model (it rides `details`).
+ *
+ *  The tag is random rather than a clock reading because `/reload` re-imports
+ *  this module in the same process while the pending list survives the swap
+ *  (state.ts) and the transcript keeps every old entry: a tag that repeated
+ *  would let a fresh report match an entry already in the transcript, and the
+ *  retry would then retire a report that was never delivered. */
+const PROCESS_TAG = randomUUID();
+let reportSeq = 0;
+
+export function nextReportId(agentId: string): string {
+	return `${agentId}:${PROCESS_TAG}:${++reportSeq}`;
+}
+
 /** Deliver a completion notification: LLM JSON as a steer message + user card. */
-export function notifyCompletion(pi: ExtensionAPI, agent: NotificationAgent, completion: AgentCompletion): void {
+export function notifyCompletion(
+	pi: ExtensionAPI,
+	agent: NotificationAgent,
+	completion: AgentCompletion,
+	reportId: string,
+): void {
 	const details: NotificationDetails = {
+		// What the transcript will carry once this lands — the retry reads it back
+		// (pending.ts landedReports) instead of assuming a silent report was lost.
+		report_id: reportId,
 		status: completion.status,
 		agent_id: agent.agentId,
 		label: agentTitle(agent.agentId, agent.label),

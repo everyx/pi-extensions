@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentCompletion } from "../agent-process.js";
 import { NOTIFICATION_CUSTOM_TYPE } from "../notification.js";
-import { PendingReports, pendingLine, reportOf } from "../pending.js";
+import { landedReports, PendingReports, pendingLine, reportOf } from "../pending.js";
 
 const abe = { agentId: "abe", label: "counter" };
 
@@ -53,9 +53,9 @@ describe("pendingLine — what a queued report says while it waits", () => {
 });
 
 describe("reportOf — which transcript message settles which report", () => {
-	it("recognizes our notification card", () => {
-		const message = { role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { agent_id: "abe" } };
-		assert.equal(reportOf(message), "abe");
+	it("recognizes our notification card by its report id", () => {
+		const message = { role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { report_id: "abe:1" } };
+		assert.equal(reportOf(message), "abe:1");
 	});
 
 	it("ignores everything else (other messages must not drop lines)", () => {
@@ -63,9 +63,11 @@ describe("reportOf — which transcript message settles which report", () => {
 			undefined,
 			{ role: "user", content: "hi" },
 			// Same shape, different channel: the sub-agent's own chat message.
-			{ role: "custom", customType: "subagent-message", details: { agent_id: "abe" } },
+			{ role: "custom", customType: "subagent-message", details: { report_id: "abe:1" } },
 			{ role: "custom", customType: NOTIFICATION_CUSTOM_TYPE },
-			{ role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { agent_id: 7 } },
+			// An agent can report several times: the agent id is not the identity.
+			{ role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { agent_id: "abe" } },
+			{ role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { report_id: 7 } },
 		];
 		for (const message of others) {
 			assert.equal(reportOf(message), undefined);
@@ -93,49 +95,94 @@ function capture() {
 	return { ui, lines: (width = 200) => render?.(width) ?? [] };
 }
 
-const landed = (agentId: string) => ({
+/** A landing card as pi hands it to `message_end`: our channel, our details. */
+const cardOf = (reportId: string) => ({
 	role: "custom",
 	customType: NOTIFICATION_CUSTOM_TYPE,
-	details: { agent_id: agentId },
+	details: { report_id: reportId },
 });
 
-describe("PendingReports — a line lives exactly as long as its report is queued", () => {
+/** Queue one report and return the id the transcript will carry for it. */
+let seq = 0;
+const queue = (
+	pending: PendingReports,
+	agent: { agentId: string; label: string },
+	completion: AgentCompletion,
+): string => {
+	const reportId = `r${++seq}`;
+	pending.add(agent, completion, reportId);
+	return reportId;
+};
+
+describe("landedReports — what the transcript proves was delivered", () => {
+	const entry = (reportId: unknown) => ({
+		type: "custom_message",
+		customType: NOTIFICATION_CUSTOM_TYPE,
+		details: { report_id: reportId },
+	});
+
+	it("collects the report ids our notification entries carry", () => {
+		const session = { getEntries: () => [entry("abe:1"), { type: "message", message: {} }, entry("zoe:2")] };
+		assert.deepEqual([...landedReports(session)], ["abe:1", "zoe:2"]);
+	});
+
+	it("reads only our channel, and only ids it can compare", () => {
+		const session = {
+			getEntries: () => [
+				// Another extension's custom message — not ours to retire.
+				{ type: "custom_message", customType: "subagent-message", details: { report_id: "x" } },
+				// Ours, but written before reports had ids.
+				{ type: "custom_message", customType: NOTIFICATION_CUSTOM_TYPE, details: {} },
+				// A custom *entry* (state, not context) with a colliding shape.
+				{ type: "custom", customType: NOTIFICATION_CUSTOM_TYPE, data: { report_id: "y" } },
+				entry(7),
+			],
+		};
+		assert.deepEqual([...landedReports(session)], []);
+	});
+
+	it("proves nothing without a transcript (so the caller does not re-send)", () => {
+		assert.deepEqual([...landedReports(undefined)], []);
+	});
+});
+
+describe("PendingReports — a line lives exactly as long as its report is unconfirmed", () => {
 	it("shows one dim line per queued report, and unregisters when the last lands", () => {
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "bg done"));
+		const id = queue(pending, abe, rep("completed", "bg done"));
 		assert.deepEqual(lines(), [" Agent @abe — counter (queued): bg done"]);
 
-		pending.settle(landed("abe"));
+		pending.settle(cardOf(id));
 		assert.deepEqual(lines(), [], "the widget is gone once nothing is queued");
 	});
 
-	it("stacks reports in completion order and settles only the matching agent", () => {
+	it("stacks reports in completion order and settles only the one that landed", () => {
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "bg done"));
-		pending.add({ agentId: "zoe", label: "index" }, rep("failed", "boom"));
-		pending.settle(landed("abe"));
+		const first = queue(pending, abe, rep("completed", "bg done"));
+		queue(pending, { agentId: "zoe", label: "index" }, rep("failed", "boom"));
+		pending.settle(cardOf(first));
 		assert.deepEqual(lines(), [" Agent @zoe — index (failed · queued): boom"]);
 	});
 
-	it("settles a resident agent's repeat reports oldest first", () => {
+	it("settles by identity, not by agent — a resident agent's other reports keep their lines", () => {
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "first"));
-		pending.add(abe, rep("completed", "second"));
-		pending.settle(landed("abe"));
-		assert.deepEqual(lines(), [" Agent @abe — counter (queued): second"]);
+		queue(pending, abe, rep("completed", "first"));
+		const second = queue(pending, abe, rep("completed", "second"));
+		pending.settle(cardOf(second));
+		assert.deepEqual(lines(), [" Agent @abe — counter (queued): first"]);
 	});
 
 	it("ignores messages that are not our cards (a stray one must not clear a line)", () => {
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 		pending.settle({ role: "user", content: "hi" });
 		pending.settle(undefined);
 		assert.equal(lines().length, 1);
@@ -145,7 +192,7 @@ describe("PendingReports — a line lives exactly as long as its report is queue
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "y".repeat(400)));
+		queue(pending, abe, rep("completed", "y".repeat(400)));
 		for (const line of lines(40)) {
 			assert.ok(visibleWidth(line) <= 40, `line fits 40 columns: ${visibleWidth(line)}`);
 		}
@@ -155,81 +202,84 @@ describe("PendingReports — a line lives exactly as long as its report is queue
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
 
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 		pending.dispose();
 		assert.deepEqual(lines(), []);
 	});
 });
 
-describe("PendingReports — undelivered reports get a second chance", () => {
-	it("hands every waiting report back, with the payload to send again", () => {
+describe("PendingReports — the transcript decides who needs another delivery", () => {
+	it("hands back every report the transcript does not prove landed", () => {
 		const { ui } = capture();
 		const pending = new PendingReports(ui);
-		pending.add(abe, rep("completed", "bg done"));
-		pending.add({ agentId: "zoe", label: "index" }, rep("stopped", "half"));
+		queue(pending, abe, rep("completed", "bg done"));
+		queue(pending, { agentId: "zoe", label: "index" }, rep("stopped", "half"));
 
 		const retried: string[] = [];
-		const n = pending.undelivered(Date.now(), (report) =>
+		const outcome = pending.reconcile(new Set(), Date.now(), (report) =>
 			retried.push(`${report.agent.agentId}:${report.completion.status}`),
 		);
 
-		assert.equal(n, 2, "both are still waiting");
+		assert.deepEqual(outcome, { retired: 0, handed: 2 }, "both are still unproven");
 		assert.deepEqual(retried, ["abe:completed", "zoe:stopped"], "in the order they were queued");
 	});
 
-	it("has nothing to hand back once the cards landed", () => {
-		const { ui } = capture();
+	// The rule the incident broke: a report the transcript has is delivered,
+	// whatever we were or were not told. The old code read a missed landing
+	// event as a lost report and re-sent it — and each re-send started a turn,
+	// so every turn re-armed it. Here no settle() ever ran, and that is fine.
+	it("retires what the transcript proves — no landing event required", () => {
+		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
-		pending.add(abe, rep("completed", "bg done"));
-		pending.settle({ role: "custom", customType: NOTIFICATION_CUSTOM_TYPE, details: { agent_id: "abe" } });
+		const id = queue(pending, abe, rep("completed", "bg done"));
 
 		let calls = 0;
-		assert.equal(
-			pending.undelivered(Date.now(), () => calls++),
-			0,
-		);
-		assert.equal(calls, 0, "a delivered report is not sent twice");
+		const outcome = pending.reconcile(new Set([id]), Date.now(), () => calls++);
+
+		assert.deepEqual(outcome, { retired: 1, handed: 0 });
+		assert.equal(calls, 0, "a delivered report is not sent again");
+		assert.deepEqual(lines(), [], "and its line goes without waiting for the event");
 	});
 
 	it("keeps the line while it retries — a second send is not a delivery", () => {
 		const { ui, lines } = capture();
 		const pending = new PendingReports(ui);
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 
-		pending.undelivered(Date.now(), () => {});
-		assert.equal(lines().length, 1, "still waiting: no card has landed");
+		pending.reconcile(new Set(), Date.now(), () => {});
+		assert.equal(lines().length, 1, "still unconfirmed: the transcript has no card for it");
 	});
 
 	it("does not send the same report twice when settles arrive in a burst", () => {
 		const { ui } = capture();
 		const pending = new PendingReports(ui);
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 
 		let calls = 0;
 		const deliver = () => calls++;
-		pending.undelivered(Date.now(), deliver);
+		pending.reconcile(new Set(), Date.now(), deliver);
 		// A second settle 300 ms later, its timer firing before the first retry
 		// could have landed the card.
-		assert.equal(pending.undelivered(Date.now(), deliver), 0);
+		assert.deepEqual(pending.reconcile(new Set(), Date.now(), deliver), { retired: 0, handed: 0 });
 		assert.equal(calls, 1, "one retry in flight per report");
 	});
 
 	it("tries again once the previous retry has had time to land", async () => {
 		const { ui } = capture();
 		const pending = new PendingReports(ui, { retryCooldownMs: 10 });
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 
 		let calls = 0;
-		pending.undelivered(Date.now(), () => calls++);
+		pending.reconcile(new Set(), Date.now(), () => calls++);
 		await new Promise((r) => setTimeout(r, 20));
-		pending.undelivered(Date.now(), () => calls++);
-		assert.equal(calls, 2, "still pending, so the second settle tries again");
+		pending.reconcile(new Set(), Date.now(), () => calls++);
+		assert.equal(calls, 2, "still unproven, so the second settle tries again");
 	});
 
 	it("leaves alone a report queued after the settle (its delivery is in flight)", () => {
 		const { ui } = capture();
 		const pending = new PendingReports(ui);
-		pending.add(abe, rep("completed", "bg done"));
+		queue(pending, abe, rep("completed", "bg done"));
 
 		let calls = 0;
 		// A whole second before the queueing, so "this report was queued after the
@@ -237,10 +287,22 @@ describe("PendingReports — undelivered reports get a second chance", () => {
 		// Date.now() calls happen to fall in — the same-millisecond case made this
 		// case fail about one run in ten.
 		const settledAt = Date.now() - 1_000;
-		assert.equal(
-			pending.undelivered(settledAt, () => calls++),
-			0,
+		assert.deepEqual(
+			pending.reconcile(new Set(), settledAt, () => calls++),
+			{ retired: 0, handed: 0 },
 		);
 		assert.equal(calls, 0);
+	});
+
+	it("says when there is nothing to reconcile", () => {
+		const { ui } = capture();
+		const pending = new PendingReports(ui);
+		assert.equal(pending.hasPending(), false, "nothing queued yet");
+
+		const id = queue(pending, abe, rep("completed", "bg done"));
+		assert.equal(pending.hasPending(), true);
+
+		pending.settle(cardOf(id));
+		assert.equal(pending.hasPending(), false, "the card landing empties it");
 	});
 });

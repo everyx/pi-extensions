@@ -45,7 +45,7 @@ import {
 	readDepth,
 	resumePathError,
 } from "./agent-process.js";
-import { deliverNotification, finishFailedWake, notifyWake, redeliverReport } from "./completion.js";
+import { deliverNotification, finishFailedWake, notifyWake, reconcileReports } from "./completion.js";
 import { canceledWakeResult, notStartedError, queuedSpawnResult, queuedWakeResult, TOOL_COPY } from "./copy.js";
 import { MSG_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
@@ -1347,13 +1347,22 @@ export default function (pi: ExtensionAPI) {
 	// ── Notification card (user side) ───────────────────
 	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderNotification);
 
+	// Confirm promptly so the queued line disappears with the report card,
+	// not at the end of the parent's run. This retires tracking immediately;
+	// reconcileReports confirms from the transcript if we missed the event.
+	// Neither path guarantees model consumption or repairs external rewrites.
+	pi.on("message_end", async (event) => {
+		shared().pending?.settle(event.message);
+	});
+
 	// A report that never landed gets another chance. pi settles a run only
-	// when nothing queued will run, so a line still waiting here was lost, not
-	// delayed: Esc wipes the queue it was riding (restoreQueuedMessagesToEditor
-	// → agent.clearAllQueues, and our message is not in the session-level list
-	// it restores to the editor), and a run that fails to start drops it before
-	// it is ever queued. Both are invisible from an extension — the missing card
-	// is the only evidence, and it is enough to retry.
+	// when nothing queued will run, so a report still missing from the transcript
+	// once the run is over was lost, not delayed: Esc wipes the queue it was
+	// riding (restoreQueuedMessagesToEditor → agent.clearAllQueues, and our message
+	// is not in the session-level list it restores to the editor), and a run that
+	// fails to start drops it before it is ever queued. Neither is observable from
+	// an extension — so the retry does not guess from silence: it reads the
+	// transcript, which pi writes at the moment the message lands.
 	pi.on("agent_settled", async () => {
 		const settledAt = Date.now();
 		const gen = shared().convGen;
@@ -1370,7 +1379,7 @@ export default function (pi: ExtensionAPI) {
 			// accidents that happen to be enough. This is what ties the timer to a
 			// conversation on purpose rather than by luck.
 			if (shared().convGen !== gen) return;
-			shared().pending?.undelivered(settledAt, redeliverReport);
+			reconcileReports(settledAt);
 		}, REDELIVERY_DELAY_MS);
 	});
 
@@ -1390,6 +1399,9 @@ export default function (pi: ExtensionAPI) {
 		// this closure): telemetry from running children arrives on rpc stdout,
 		// not from a tool call.
 		captureUi(ctx);
+		// The transcript belongs to this conversation, like the handle: the retry
+		// reads it to learn whether a report landed (pending.ts landedReports).
+		shared().transcript = ctx.sessionManager;
 		// Every session start arms exactly one sweep: the first one of a process,
 		// the one of a session switch (new/resume/fork), and the reload's
 		// successor (whose departing instance cleared the handle). The guard inside
@@ -1437,6 +1449,7 @@ export default function (pi: ExtensionAPI) {
 			s.pi = null;
 			s.adopted = false;
 			s.ui = undefined;
+			s.transcript = undefined;
 			s.widget?.rebind(undefined);
 			s.pending?.rebind(undefined);
 			s.detachGen++;
@@ -1484,6 +1497,7 @@ export default function (pi: ExtensionAPI) {
 		const handle = s.pi;
 		s.ended = true;
 		s.pi = null;
+		s.transcript = undefined;
 		// The next conversation gets its own generation: callbacks born in this one
 		// (a child's last stdout bytes, a held agent's finish chain, a pending
 		// retry) must not act on state that has since been adopted and reset.

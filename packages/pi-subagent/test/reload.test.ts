@@ -104,7 +104,11 @@ function tuiHost(): {
 	return { ui, calls, live: () => [...map.keys()], lines };
 }
 
-const ctx = (ui: unknown): unknown => ({ mode: "tui", ui, cwd: "/tmp" });
+/** The transcript the retry reads: empty here, so every report is "unproven"
+ *  and the delivery path under test is the one that matters. */
+const transcript = { getEntries: (): readonly unknown[] => [] };
+
+const ctx = (ui: unknown): unknown => ({ mode: "tui", ui, cwd: "/tmp", sessionManager: transcript });
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -182,7 +186,7 @@ describe("reload — the agents outlive the extension instance", () => {
 		const widget = new AgentWidget(uiA.ui as never);
 		widget.add(agentRow as never, "running");
 		const pending = new PendingReports(uiA.ui as never);
-		pending.add({ agentId: "abe", label: "counter" }, done);
+		pending.add({ agentId: "abe", label: "counter" }, done, "abe:1");
 		shared().widget = widget;
 		shared().pending = pending;
 		assert.deepEqual(uiA.live(), ["pi-ui-status", "pi-subagent-pending"], "both surfaces draw on the first instance");
@@ -202,10 +206,10 @@ describe("reload — the agents outlive the extension instance", () => {
 		// Still deliverable, not silently dropped by the swap: a report queued
 		// before the reload is still waiting for the card the reload interrupted.
 		let handed = 0;
-		assert.equal(
-			shared().pending?.undelivered(Date.now() + 1, () => handed++),
-			1,
-			"the queued report is still there to hand over",
+		assert.deepEqual(
+			shared().pending?.reconcile(new Set(), Date.now() + 1, () => handed++),
+			{ retired: 0, handed: 1 },
+			"the unconfirmed report is still there to hand over",
 		);
 		assert.equal(handed, 1);
 	});
@@ -215,7 +219,7 @@ describe("reload — the agents outlive the extension instance", () => {
 		extension(a.pi);
 		const ui = tuiHost();
 		const pending = new PendingReports(ui.ui as never);
-		pending.add({ agentId: "abe", label: "counter" }, done);
+		pending.add({ agentId: "abe", label: "counter" }, done, "abe:1");
 		shared().pending = pending;
 
 		// A run settles and arms the retry timer; the reload lands inside the
@@ -408,9 +412,9 @@ describe("reload — the agents outlive the extension instance", () => {
 			"the ended conversation's handle is not used for a report",
 		);
 		assert.equal(shared().deferred.length, 0, "nothing is parked for a future conversation");
-		assert.equal(
-			pending.undelivered(Date.now() + 1, () => {}),
-			0,
+		assert.deepEqual(
+			pending.reconcile(new Set(), Date.now() + 1, () => {}),
+			{ retired: 0, handed: 0 },
 			"and no queued line is left behind",
 		);
 		// Without this the state keeps a handle pi has already invalidated, which
@@ -448,7 +452,7 @@ describe("reload — the agents outlive the extension instance", () => {
 		extension(a.pi);
 		await a.fire("session_shutdown", { reason: "new" });
 
-		redeliverReport({ agent: { agentId: "abe", label: "counter" }, completion: done });
+		redeliverReport({ reportId: "abe:1", agent: { agentId: "abe", label: "counter" }, completion: done });
 
 		assert.equal(shared().deferred.length, 0, "an unreadable report is dropped, not queued");
 	});
