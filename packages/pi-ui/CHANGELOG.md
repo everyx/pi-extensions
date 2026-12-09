@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.4.1...pi-ui-v1.5.0) (2026-12-09)
+
+
+### Features
+
+* **pi-ui:** add a queued row status and a restartable elapsed clock ([9b3ddde](https://github.com/everyx/pi-extensions/commit/9b3dddef008bb475dc4f44d2647ac5b6533a6489))
+
 ## [1.4.1](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.4.0...pi-ui-v1.4.1) (2026-12-04)
 
 
