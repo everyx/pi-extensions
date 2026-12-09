@@ -1,6 +1,6 @@
 /**
- * pi-subagent — pending reports: the completion reports that are queued but
- * not yet in the transcript.
+ * pi-subagent — pending reports: completion reports awaiting confirmation
+ * that pi accepted them into the conversation.
  *
  * A notification reaches pi as a steer message, and pi hands it to the model
  * at the parent's next tool boundary — not the moment the child finishes. In
@@ -11,7 +11,7 @@
  * pi shows its own queued messages in exactly that window (`Steering:` /
  * `Follow-up:` lines above the editor, gone when delivered). Our notification
  * rides pi's agent-level steering queue, which that block does not read — so
- * we render the same idea ourselves: one dim line per undelivered report,
+ * we render the same idea ourselves: one dim line per unconfirmed report,
  * removed the moment its card lands.
  */
 
@@ -70,19 +70,52 @@ export function pendingLine(
 }
 
 /**
- * Which agent's report a transcript message is — undefined when it is not one
- * of our notification cards. pi emits message events for the custom message
- * we sent (role "custom", our customType, our details), so the agent id there
- * identifies the queued line this message settles.
+ * Which report a transcript message is — undefined when it is not one of our
+ * notification cards. The identity is the `report_id` we put in `details` when
+ * the report was handed to pi: an agent can report more than once (a resident
+ * agent reports every turn), so the agent id alone cannot say which line a
+ * landing card settles.
  */
 export function reportOf(message: unknown): string | undefined {
-	const m = message as { role?: unknown; customType?: unknown; details?: { agent_id?: unknown } } | undefined;
+	const m = message as { role?: unknown; customType?: unknown; details?: { report_id?: unknown } } | undefined;
 	if (m?.role !== "custom" || m.customType !== NOTIFICATION_CUSTOM_TYPE) return undefined;
-	return typeof m.details?.agent_id === "string" ? m.details.agent_id : undefined;
+	return typeof m.details?.report_id === "string" ? m.details.report_id : undefined;
+}
+
+/** The slice of pi's session manager we read: the entries, and nothing else. */
+export type Transcript = { getEntries(): readonly unknown[] };
+
+/**
+ * The reports the transcript proves were delivered.
+ *
+ * This is the fact the retry needs, and it is the reason this module no longer
+ * mistakes "no observer reported a landing" for "lost". pi persists a custom
+ * message as a `custom_message` entry (with our `details`) at the moment it
+ * hands it to the model — the same moment the card appears — so the transcript
+ * answers the question by itself, whether or not any handler of ours was
+ * listening. A refactor that drops a subscription can cost an immediate line
+ * update; it can no longer cost a report.
+ *
+ * A session with no transcript handle (an older host, a test that did not wire
+ * one) yields nothing: unprovable, and the caller sends nothing rather than
+ * guess — see reconcileReports.
+ */
+export function landedReports(session: Transcript | undefined): Set<string> {
+	const landed = new Set<string>();
+	if (!session) return landed;
+	for (const entry of session.getEntries()) {
+		const e = entry as { type?: unknown; customType?: unknown; details?: { report_id?: unknown } };
+		if (e?.type !== "custom_message" || e.customType !== NOTIFICATION_CUSTOM_TYPE) continue;
+		const id = e.details?.report_id;
+		if (typeof id === "string") landed.add(id);
+	}
+	return landed;
 }
 
 interface PendingEntry {
-	agentId: string;
+	/** What the transcript will say once this report lands (notification.ts
+	 *  stamps the same id into its `details`). */
+	reportId: string;
 	line: string;
 	/** The report itself, kept so it can be handed to pi again: the line is
 	 *  what the user sees, this is what the model must eventually receive. */
@@ -102,6 +135,8 @@ const RETRY_COOLDOWN_MS = 5_000;
 
 /** A report awaiting delivery, in the only shape driving it again needs. */
 export interface PendingReport {
+	/** Identifies the delivered message in the transcript (see landedReports). */
+	reportId: string;
 	agent: NotificationAgent;
 	completion: AgentCompletion;
 }
@@ -109,16 +144,14 @@ export interface PendingReport {
 /**
  * The queued-report lines above the editor.
  *
- * One line per undelivered report, in completion order; a line goes away when
- * its card lands — so its lifetime is exactly the report's trip through pi's
- * steering queue, and the two events the user sees (line disappears, card
- * appears) are one event. Nothing else removes a line: a session that dies
- * mid-flight takes the widget with it.
+ * One line per delivered-but-unconfirmed report, in completion order; a line
+ * goes away when its card lands. Nothing else removes a line: a session that
+ * dies mid-flight takes the widget with it.
  */
 export class PendingReports {
 	/** Null while detached between a reload's shutdown and its successor. */
 	private ui: ExtensionUIContext | undefined;
-	/** Insertion-ordered; the key exists so a report can be settled by agent. */
+	/** Insertion-ordered; the key exists so a report can be settled by id. */
 	private readonly entries = new Map<number, PendingEntry>();
 	private nextId = 1;
 	private registered = false;
@@ -131,27 +164,34 @@ export class PendingReports {
 		this.retryCooldownMs = opts.retryCooldownMs ?? RETRY_COOLDOWN_MS;
 	}
 
+	/** Whether anything is waiting — the caller's cue to skip reading the
+	 *  transcript at all, which is the common case on every settle. */
+	hasPending(): boolean {
+		return this.entries.size > 0;
+	}
+
 	/** Show a report as queued — called the moment the notification is handed
 	 *  to pi, i.e. before pi can have rendered its card. */
-	add(agent: NotificationAgent, completion: AgentCompletion): void {
+	add(agent: NotificationAgent, completion: AgentCompletion, reportId: string): void {
 		this.entries.set(this.nextId++, {
-			agentId: agent.agentId,
+			reportId,
 			line: pendingLine(agent, completion),
-			report: { agent, completion },
+			report: { reportId, agent, completion },
 			queuedAt: Date.now(),
 		});
 		this.refresh();
 	}
 
 	/**
-	 * Hand every report that never landed back to the caller for delivery.
+	 * Settle up with the transcript: retire what landed, hand back what did not.
 	 *
-	 * A line lives exactly as long as its card is missing, and pi settles a run
-	 * only when nothing queued will run — so a report still waiting once the run
-	 * is over was lost, not delayed. Esc wipes the queue it was riding
-	 * (`restoreQueuedMessagesToEditor` → `agent.clearAllQueues`), and a run that
-	 * fails to start drops it before it is ever queued. Neither is visible from
-	 * here, but the evidence is the same: the card never came.
+	 * `landed` is the transcript's answer (landedReports), not our own memory of
+	 * who reported in — which is the whole point. The retry exists because a
+	 * delivery can be lost (Esc wipes the queue it rode, a run that fails to
+	 * start drops it before it is queued), and neither loss is observable from
+	 * an extension. Inferring "lost" from "we were not told" is what turned a
+	 * missing observer into an endless loop; asking the transcript makes the
+	 * report's presence the evidence and its absence the only reason to re-send.
 	 *
 	 * Two things keep one report from being sent twice. A report queued after
 	 * the settle is on a delivery that has not had its turn yet, and a report
@@ -165,27 +205,38 @@ export class PendingReports {
 	 * leaves the queue alone — there the same result can be reported twice, which
 	 * is the cheaper failure than a parent that never hears back.
 	 */
-	undelivered(queuedBefore: number, deliver: (report: PendingReport) => void): number {
+	reconcile(
+		landed: ReadonlySet<string>,
+		queuedBefore: number,
+		deliver: (report: PendingReport) => void,
+	): { retired: number; handed: number } {
 		const now = Date.now();
+		let retired = 0;
 		let handed = 0;
-		for (const entry of this.entries.values()) {
+		for (const [id, entry] of this.entries) {
+			if (landed.has(entry.reportId)) {
+				this.entries.delete(id);
+				retired++;
+				continue;
+			}
 			if (entry.queuedAt > queuedBefore) continue;
 			if (entry.retriedAt !== undefined && now - entry.retriedAt < this.retryCooldownMs) continue;
 			entry.retriedAt = now;
 			deliver(entry.report);
 			handed++;
 		}
-		return handed;
+		if (retired > 0) this.refresh();
+		return { retired, handed };
 	}
 
-	/** One of our notification cards landed in the transcript: that report is
-	 *  delivered — drop its line (the oldest first: a resident agent can report
-	 *  more than once, and reports land in the order they were queued). */
+	/** Confirm from the message event immediately so the line disappears with
+	 *  its card. This ends tracking, not just display; reconciliation is the
+	 *  alternative confirmation path when the event is missed. */
 	settle(message: unknown): void {
-		const agentId = reportOf(message);
-		if (!agentId) return;
+		const reportId = reportOf(message);
+		if (!reportId) return;
 		for (const [id, entry] of this.entries) {
-			if (entry.agentId !== agentId) continue;
+			if (entry.reportId !== reportId) continue;
 			this.entries.delete(id);
 			this.refresh();
 			return;

@@ -62,6 +62,10 @@ export type SubagentDetails = {
  * context (verified against pi's convertToLlm).
  */
 export interface NotificationDetails {
+	/** Identity of this delivered report, unique per delivery. It is what the
+	 *  transcript is keyed by, so it is how a lost report is told apart from a
+	 *  delivered one (pending.ts landedReports). */
+	report_id: string;
 	status: string;
 	agent_id: string;
 	/** Required — always passed by notifyCompletion (AgentProcess.label). */

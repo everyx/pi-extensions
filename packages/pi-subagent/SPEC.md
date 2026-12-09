@@ -117,7 +117,7 @@ session: /path/...jsonl
 - 通知是 pi 的 steer：pi 在**父进程下一个循环边界**（当前这一步工具调用跑完）才把它交给模型，不是子代理结束的那一刻。中间这段时间报告已存在（widget 行随 agent 结束已经移除）但谁都没读到——UI 必须说出来，否则「行消失」与「卡片出现」看起来像同一件事发生了两次
 - 形态取 pi 自己的排队消息块（`Steering:` / `Follow-up:`：aboveEditor、dim、单行截断）：一个未送达报告一行，按完成顺序堆叠。**不带** pi 那行 `↳ … to edit all queued messages`——那行暗示可以捞回编辑器改，而子代理报告不可编辑
 - `(queued)` 是这份报告的状态，冒号后是它的头一行（多行只取首行非空行）；异常结局带上结局词，与卡片尾部同一套词汇，`queued` 取 pi 的队列词汇。**与配额的 `queued` 是两个东西**：这里说的是「报告还没被 pi 交给模型」，配额那边说的是「子代理还没拿到名额」——同一个词，两个状态机，别拿一个去解释另一个
-- 生命周期：交给 pi 的那一刻出现，**卡片真正落进转录的那一刻消失**（pi 的 `message_end` 事件就是卡片出现）；会话被中途杀掉不专门兜底——widget 随会话一起走
+- 生命周期：交给 pi 的那一刻出现；收到对应的消息事件后立即销行，让 queued 行随报告卡片出现而消失，不等父代理整轮结束。如果漏掉事件，下次 `agent_settled` 对账用转录补确认并销行，期间可能一直显示 queued。**事件和转录任一确认都能结束跟踪**，不是先隐藏 UI、再等转录最终裁决。这里的送达只指 pi 接收报告进对话，不代表模型请求成功或模型已理解报告；会话被中途杀掉不专门兜底，widget 随会话一起走
 - 独立 widget key（`pi-subagent-pending`），不参与 Agents 的 `done n/total` 计数：同一件事不报两遍
 
 ### Agents 状态 widget（aboveEditor）
@@ -239,7 +239,13 @@ queued → running ──→ completed（通知）
 - spawn 失败不投递通知：isError 工具结果已经同时告知 LLM 和用户，重复的通知只会说两遍
 - **唤醒轮次同样投递**（2026-08-22）：persistent 代理被 agent_send 唤醒并成功完成后，输出经 onIdle → notifyCompletion 回到派发者上下文——与首轮对称（否则 `agent_send` 只回 "delivered"，答案落在父看不见的地方）。主动 stop（stoppedByControl）保持静默；失败唤醒照旧报 failed
 - **投递延迟是 pi 的语义，不是 bug**（2026-10-12 实测）：子代理完成 → widget 行当刻消失，通知卡要到父进程下一个循环边界才出现（实测父进程 `sleep 30` 在跑时差 18.2s；父进程空闲时两者同刻）。pi 0.85.1（1.0 前）行为一致，非版本回归。这段等待由「待送达报告行」显式承担
-- **丢了的报告要重投**（2026-10-24）：pending 行活着 = 卡片没落。pi 只在「这一轮跑完且队列已空」时 settle（`_handlePostAgentRun` → `hasQueuedMessages()`），所以 settle 之后还在等的报告是**丢了**，不是延迟。两条已证实的丢失路径：① Esc / `ctx.abort()` 走 `restoreQueuedMessagesToEditor` → `agent.clearAllQueues()`，而我们的 custom message 不在它恢复给编辑器的 session 级名单里（那名单只装用户手打，`agent-session.js:1796`）—— 直接蒸发；② run 启动失败（`_prepareRun` 抛；`pi.sendMessage` 把拒绝只报给 UI，扩展不可见）。两者我们都看不见，唯一证据是卡片没来。所以 `agent_settled` 后 500ms 仍 pending、且创建时间早于该次 settle 的条目原样重投一次（同一条目 5s 冷却）。普通 settle 不会与「还在队列里的原件」撞车（settle 的前提就是队列空），但 aborted 且非 TUI 的 abort 不清队列 —— 那种情况下宁可重复一次，也不赌丢失。A/B 实测（同一个「子代理在长工具里到点、父进程按 Esc」场景）：无重投 0 条，有重投 1 条（Esc 后 1 秒落地）
+- **丢了的报告要重投，但判据是转录里的证据，不是我们的沉默**（2026-10-24，2026-12-09 改成证据式）：pi 只在「这一轮跑完且队列已空」时 settle（`_handlePostAgentRun` → `hasQueuedMessages()`），所以 settle 之后仍未确认的报告要么丢了、要么还在途。两条已证实的丢失路径：① Esc / `ctx.abort()` 走 `restoreQueuedMessagesToEditor` → `agent.clearAllQueues()`，而我们的 custom message 不在它恢复给编辑器的 session 级名单里（那名单只装用户手打，`agent-session.js:1796`）—— 直接蒸发；② run 启动失败（`_prepareRun` 抛；`pi.sendMessage` 把拒绝只报给 UI，扩展不可见）。两者我们从事件上都看不见。
+  - **曾经的判据**「pending 行还活着 ⇒ 丢了」是**从沉默推结论**，而沉默既可能是丢、也可能是我们自己没听见。前者会重投（本意），后者会重投一份模型已经读过的报告——而重投是 `triggerTurn` 的 steer，会开一轮，这一轮跑完又是一个 settle ⇒ **自喂无限循环**（2026-12-09 实际发生：一份 17.7KB 报告被重投 20 次、一次一轮，直到手动关会话）。同一个 bug 的接线（`message_end` → `settle()`）在 `b0d4af9` 里被删掉过——判据依赖一个可以被重构删掉的订阅，就等于把正确性押在「别删我」上
+  - **现在的重投判据**：消息事件已确认的报告立即结束跟踪；仍待确认的报告带着 `details.report_id` 在转录中查证。pi 会把 custom message 连同 details 写为 `custom_message` 条目，且 details 不进 LLM 上下文。`agent_settled` 后的对账找到 ID 就销行、不重投；查不到且满足投递时间与冷却条件才重投。事件漏掉不会再把已经落地的报告误判为丢失。ID 使用随机 tag，避免 `/reload` 重新 import 后序号归零与旧报告混淆
+  - 没有转录可查时，对账不销行也不重投；正常消息事件仍可销行。我们不能仅凭事件缺席断言丢失，也不能提前保证 queued 报告最终一定送达
+  - **支持边界**：依赖 pi 正常保存 custom message 及其 details，不兜底其他扩展改写或删除本报告的标识、正文、卡片数据。标识丢失不等于正文未送达，我们无法可靠区分；强行重投可能重复，强行确认可能漏报。因此不新增重试上限或临时 UI 状态来猜测修复。此类改写可能造成卡片缺失数据、跟踪提前结束，或待确认报告被重复投递，取决于改写发生在确认前还是确认后
+  - 冷却仍在，但语义降级为限速：同一条目 5s 内不重复重投（一批 settle 各带一个定时器）；`queuedAt > settledAt` 的条目跳过（它的投递还在途）。普通 settle 不会与「还在队列里的原件」撞车（settle 的前提就是队列空），但 aborted 且非 TUI 的 abort 不清队列 —— 那种情况下宁可重复一次，也不赌丢失
+  - 成本：读转录是 O(会话条目数)（`getEntries()` 内部还要 filter 出一份新数组），而每轮结束都 settle、待确认报告却是例外——所以**没有待确认条目时根本不读**（`PendingReports.hasPending()`）。要更省只能等 pi 提供「自某条目以来」的读接口
 
 ### Graceful turn limits
 

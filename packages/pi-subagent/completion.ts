@@ -21,8 +21,8 @@
  */
 
 import type { AgentCompletion } from "./agent-process.js";
-import { type NotificationAgent, notifyCompletion } from "./notification.js";
-import type { PendingReport } from "./pending.js";
+import { type NotificationAgent, nextReportId, notifyCompletion } from "./notification.js";
+import { landedReports, type PendingReport } from "./pending.js";
 import { shared } from "./state.js";
 
 /** What a wake report needs from a live process — the three RPC calls included. */
@@ -73,8 +73,37 @@ export function deliverNotification(agent: NotificationAgent, completion: AgentC
 		s.deferred.push(() => deliverNotification(agent, completion));
 		return;
 	}
-	s.pending?.add(agent, completion);
-	notifyCompletion(s.pi, agent, completion);
+	const reportId = nextReportId(agent.agentId);
+	s.pending?.add(agent, completion, reportId);
+	notifyCompletion(s.pi, agent, completion, reportId);
+}
+
+/**
+ * Ask the transcript which reports arrived, and act on the answer: retire the
+ * lines whose cards are there, hand the rest back for delivery.
+ *
+ * Reports still tracked after the message event need transcript evidence
+ * before a retry. Missing our event must not replay a report pi already
+ * recorded; either the event or this reconciliation can retire its line.
+ *
+ * Runs on a timer armed by agent_settled, so it reads the live handle and
+ * refuses when no instance owns the state or the conversation ended.
+ */
+export function reconcileReports(settledAt: number): void {
+	const s = shared();
+	if (s.ended || !s.pi) return;
+	// No transcript, no confirmation — in either direction. A report still on
+	// the list is neither re-sent nor retired: with nothing to read, a guess in
+	// the "must be lost" direction is what armed the loop, and a guess in the
+	// other direction would silently drop it. The stale line is the cheaper
+	// failure.
+	if (!s.transcript) return;
+	const pending = s.pending;
+	// Reading the transcript copies every entry in the session, and a settle
+	// ends every turn while a waiting report is the rare case — so ask whether
+	// there is anything to reconcile before paying for the answer.
+	if (!pending?.hasPending()) return;
+	pending.reconcile(landedReports(s.transcript), settledAt, redeliverReport);
 }
 
 /**
@@ -91,7 +120,7 @@ export function redeliverReport(report: PendingReport): void {
 		s.deferred.push(() => redeliverReport(report));
 		return;
 	}
-	notifyCompletion(s.pi, report.agent, report.completion);
+	notifyCompletion(s.pi, report.agent, report.completion, report.reportId);
 }
 
 /**

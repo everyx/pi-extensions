@@ -26,7 +26,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { LiveTree } from "./live-tree.js";
-import type { PendingReports } from "./pending.js";
+import type { PendingReports, Transcript } from "./pending.js";
 import type { SpawnQueue } from "./quota.js";
 import type { AgentRegistry } from "./registry.js";
 import type { TreeTelemetry } from "./tree-display.js";
@@ -57,6 +57,10 @@ export interface SubagentState {
 	pending: PendingReports | null;
 	/** Child→parent status channel, refreshed by every tool execute. */
 	ui: StatusSink | undefined;
+	/** The parent transcript, read-only. Captured on session_start because it is
+	 *  a property of the conversation (like `pi`), and read whenever the retry
+	 *  needs the fact instead of a guess: did this report land? */
+	transcript?: Transcript;
 	/** Work that arrived while no instance owned the state. */
 	deferred: Array<() => Promise<void> | void>;
 	/** True once a successor has taken over this state. */

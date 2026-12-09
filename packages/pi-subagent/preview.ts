@@ -159,6 +159,7 @@ type StreamCard =
 	| {
 			kind: "notification";
 			details: {
+				report_id: string;
 				status: "completed" | "failed" | "stopped";
 				agent_id: string;
 				label: string;
@@ -673,6 +674,7 @@ const pathA: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "max",
 						label: "检查 CI 配置",
@@ -726,6 +728,7 @@ const pathA: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "max",
 						label: "检查 CI 配置",
@@ -740,6 +743,7 @@ const pathA: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "zoe",
 						label: "慢查询排查",
@@ -903,6 +907,7 @@ const pathE: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "max",
 						label: "检查 CI 配置",
@@ -922,6 +927,7 @@ const pathE: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "max",
 						label: "检查 CI 配置",
@@ -948,6 +954,7 @@ const pathE: LifecyclePath = {
 				{
 					kind: "notification",
 					details: {
+						report_id: "preview",
 						status: "completed",
 						agent_id: "max",
 						label: "检查 CI 配置",
