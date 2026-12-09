@@ -19,11 +19,19 @@ pi 扩展的共享原语库，两族：**视图**（数据驱动卡片——工�
 | `context.ts` | LLM context 保护：stashOverflow（截断 + /tmp 落盘）+ truncationMarker | 全部 |
 | `spinner.ts` | Spinner 动画 + formatDuration/durationMeta；**兼容转发** width 的 clipTail/safeTitle（新代码一律从 `width.js` 导入） | 全部 |
 | `ticker.ts` | 共享动画时钟（多订阅最小间隔聚合） | ticker / TickerHandle |
-| `widget.ts` | 前台状态指示器（Agents 条、进度 meta、idle 行） | StatusWidget / **counterParts**（计数词汇单源）等 |
+| `widget.ts` | 前台状态指示器（Agents 条、进度 meta、idle / queued 行） | StatusWidget / **counterParts**（计数词汇单源）等 |
 | `card.ts` / `view.ts` | 视图族：卡片积木 + createToolView 声明工厂 | 见各自文件 |
 | `preview-runtime.ts` | **dev-only** storybook 运行时：主题深加载 hack + 框架 shell 模拟（生产代码禁止导入） | createPreviewRuntime |
 
 无 index 桶文件——按模块深路径导入，树摇友好且职责自明。
+
+### 状态词汇（`WidgetStatus`）
+
+`running`（spinner + 计时） / `idle`（‖ 驻留，无 meta） / `queued`（⧗ 等待名额，**无 spinner**、meta `(queued)`） / `finished` 终态三件套 `done` / `failed` / `stopped`（注册即摘除并计入 `done n/total`）。
+
+- **`queued` 不是终态**：`statusToResult` 不为它产生结果，所以行会留着、`done`/`failed` 计数不动；它只是「活着但还没开始工作」，排队位置由调用方写进活动行（如 pi-subagent 的 `queued (2 ahead)`）。
+- **图标与 meta 走 `muted`，标题色不变**：`theme.fg("muted", "⧗")` 与 `(queued)` 是这条行唯一变暗的部分，标题仍用与其它行一致的 `bashMode`——整行变暗会把「在等」和「被折叠/失效」搞混，而标题要一直能读。
+- **`start(id, startedAt)`** 专供「排队 → 开跑」：换状态的同时重置计时起点，因为队列里的等待不属于这次运行。
 
 ## 折叠语义
 
