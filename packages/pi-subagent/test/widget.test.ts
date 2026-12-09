@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { interpretEvent } from "../event-interpret.js";
 import { AgentWidget, activityToRows } from "../widget.js";
 
 describe("activityToRows — pure data (width clipping lives in the widget render layer)", () => {
@@ -25,12 +26,62 @@ describe("activityToRows — pure data (width clipping lives in the widget rende
 		const rows = activityToRows({ kind: "text", text: "y".repeat(1000) });
 		assert.equal(rows[0]?.content, "y".repeat(1000));
 	});
+
+	it("renders a retry wait as one thinking-styled sentence (waiting, not working)", () => {
+		const rows = activityToRows({
+			kind: "throttled",
+			attempt: 2,
+			maxAttempts: 3,
+			delayMs: 4000,
+			reason: "429 Rate limited",
+		});
+		assert.deepEqual(rows, [{ style: "thinking", content: "retry 2/3 in 4s: 429 Rate limited" }]);
+	});
+
+	it("rounds a sub-second delay to whole seconds", () => {
+		const rows = activityToRows({ kind: "throttled", attempt: 1, maxAttempts: 3, delayMs: 1_400, reason: "429" });
+		assert.equal(rows[0]?.content, "retry 1/3 in 1s: 429");
+	});
+
+	it("drops the wait when the delay is zero (baseDelayMs: 0 is legal)", () => {
+		const rows = activityToRows({ kind: "throttled", attempt: 1, maxAttempts: 3, delayMs: 0, reason: "429" });
+		assert.equal(rows[0]?.content, "retry 1/3: 429", "no `in 0s` — a wait with no wait in it");
+	});
+
+	it("leaves no dangling separator when there is no reason", () => {
+		const rows = activityToRows({ kind: "throttled", attempt: 1, maxAttempts: 3, delayMs: 2000, reason: "" });
+		assert.equal(rows[0]?.content, "retry 1/3 in 2s");
+	});
+});
+
+describe("render — a long retry reason must not eat the head", () => {
+	it("keeps `retry 2/3` on the line at 80 columns", () => {
+		// The activity row is tail-truncated (pi-ui keep: "tail"), so an over-long
+		// reason would delete the `retry n/m in Xs:` head — the half that says it
+		// is waiting rather than stuck. Data-layer assertions cannot see this;
+		// only the rendered line can. Reasons are capped upstream (firstLine).
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.add(agent(), "running");
+
+		const [ev] = interpretEvent({
+			type: "auto_retry_start",
+			attempt: 2,
+			maxAttempts: 3,
+			delayMs: 4000,
+			errorMessage: "upstream overloaded while dispatching this request to the selected provider",
+		});
+		if (ev?.type !== "throttled") throw new Error("expected a throttled event");
+		w.updateActivity("zoe", ev.activity);
+
+		assert.match(lines(80).join("\n"), /retry 2\/3/, "the head survives tail clipping");
+	});
 });
 
 // ── idle hides the live-output line ──────────────────────
 // The agent row (A2) is addressability and stays; the output line (A3) claims
 // "this is what is happening now", which idle contradicts.
-function capture(): { ui: never; lines: () => string[] } {
+function capture(): { ui: never; lines: (width?: number) => string[] } {
 	let render: ((width?: number) => string[]) | undefined;
 	const ui = {
 		setWidget: (_key: string, widget: unknown): void => {
@@ -43,7 +94,7 @@ function capture(): { ui: never; lines: () => string[] } {
 					: undefined;
 		},
 	} as never;
-	return { ui, lines: () => render?.() ?? [] };
+	return { ui, lines: (width) => render?.(width) ?? [] };
 }
 
 const theme = {

@@ -773,6 +773,12 @@ export class AgentProcess {
 					this.onDelta?.(ev.delta);
 					break;
 				}
+				case "throttled":
+					// Waiting, not computing — see AgentActivity in event-interpret.ts for
+					// why this is the latest activity and never a card event.
+					this.latestActivity = ev.activity;
+					this.onActivityChange?.(ev.activity);
+					break;
 				case "agent_failed":
 					this.agentError = ev.error;
 					break;

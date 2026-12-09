@@ -118,6 +118,22 @@ export class AgentWidget {
 export function activityToRows(activity: AgentActivity | undefined): WidgetRow[] {
 	if (!activity) return [];
 	if (activity.kind === "thinking") return [{ style: "thinking", content: "Thinking..." }];
+	// A retry backoff is waiting, not working — the row says so, so silence is
+	// not read as a hung agent. Seconds, because the row is read at a glance
+	// and milliseconds are noise there.
+	if (activity.kind === "throttled") {
+		const secs = Math.round(activity.delayMs / 1000);
+		// `baseDelayMs: 0` is a legal config: "in 0s" is a wait with no wait in
+		// it, so the phrase is dropped rather than printed as a zero.
+		const wait = secs > 0 ? ` in ${secs}s` : "";
+		const why = activity.reason ? `: ${activity.reason}` : "";
+		return [
+			{
+				style: "thinking",
+				content: `retry ${activity.attempt}/${activity.maxAttempts}${wait}${why}`,
+			},
+		];
+	}
 	// Tool args can carry multi-line payloads (e.g. write) — flatten newlines
 	// into a single excerpt line (tail truncation happens at render time).
 	if (activity.kind === "tool")
