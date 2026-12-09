@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.1](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.11.0...pi-subagent-v1.11.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **pi-subagent:** retry a report on evidence, not on our own silence ([27f43dd](https://github.com/everyx/pi-extensions/commit/27f43dde38b17e05bb8e1bd35b075796cfb0e0c4))
+
 ## [1.11.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.10.0...pi-subagent-v1.11.0) (2026-12-09)
 
 
