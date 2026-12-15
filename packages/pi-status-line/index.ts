@@ -33,13 +33,108 @@ interface UsageLike {
 	cost?: { total?: number } | null;
 }
 
-/** Just enough of a session entry to read usage out of it. */
+/**
+ * The one loose entry shape both consumers share — usage summing and
+ * routed-identity capture — so hosts/fakes only need the fields read here.
+ */
 interface SessionEntryLike {
 	type: string;
+	id?: string;
+	targetId?: string;
+	replacement?: unknown;
 	/** `usage` rows carry a source: a subagent's run, pi's own `cache_warm`, … */
 	kind?: string;
-	message?: { role?: string; usage?: UsageLike | null } | null;
+	message?: {
+		role?: string;
+		usage?: UsageLike | null;
+		provider?: unknown;
+		model?: unknown;
+		stopReason?: string;
+	} | null;
 	usage?: UsageLike | null;
+}
+
+/** `ctx.getContextUsage()` result, loosely typed for hosts/fakes that omit it. */
+interface ContextUsageLike {
+	percent: number | null;
+	contextWindow: number;
+}
+
+/** Provider/model named by the latest successful assistant response (miss-only capture). */
+interface RoutedIdentity {
+	provider: string;
+	modelId: string;
+}
+
+/**
+ * Unified footer cache key — every field compares by identity (`===`), never
+ * stringified, mirroring pi's built-in footer cache (`session`, `sessionId`,
+ * `leafId`, `entryCount`, `limitsModel`). `routedRef` is the physical model a
+ * virtual model routed to (via `modelRegistry.find` on the captured identity),
+ * or `undefined` for physical models.
+ */
+interface FooterCacheKey {
+	sessionManager: unknown;
+	sessionId: string;
+	leafId: string;
+	entryCount: number;
+	model: unknown;
+	routedRef: unknown;
+}
+
+/** What a cache miss computes once and hits reuse; a null payload means "never computed". */
+interface CachedFooterData {
+	totals: SessionTotals;
+	ctxUsage: ContextUsageLike | undefined;
+	sessionName: string | null;
+}
+
+/**
+ * Capture the routed identity for a virtual model, miss-only, mirroring pi's
+ * projection semantics: walk backwards to the first successful assistant
+ * response (`findLatestResponse`) that the latest `context_edit` for it did
+ * not null out (`replacement: null`). Source chain: `buildContextEntries()`
+ * (the projection pi routes from) → `getBranch()` (current leaf path) → the
+ * fetched log. The full log is last resort only: off-branch and
+ * pre-compaction rows can fingerprint a model this branch never routed to.
+ * A found message without provider/model yields `undefined` — the same place
+ * pi's `getPhysicalModel(undefined, …)` lands.
+ */
+function captureRouted(fallbackEntries: readonly SessionEntryLike[], manager: unknown): RoutedIdentity | undefined {
+	let fetchedEntries: readonly SessionEntryLike[] | undefined;
+	try {
+		const build = (manager as { buildContextEntries?: unknown }).buildContextEntries;
+		if (typeof build === "function") {
+			const result = (manager as { buildContextEntries(): unknown }).buildContextEntries();
+			if (Array.isArray(result)) fetchedEntries = result as SessionEntryLike[];
+		}
+	} catch {}
+	if (!fetchedEntries) {
+		try {
+			const branch = (manager as { getBranch?: unknown }).getBranch;
+			if (typeof branch === "function") {
+				const result = (manager as { getBranch(): unknown }).getBranch();
+				if (Array.isArray(result)) fetchedEntries = result as SessionEntryLike[];
+			}
+		} catch {}
+	}
+	const contextEntries = fetchedEntries ?? fallbackEntries;
+	const latestEdit = new Map<string, SessionEntryLike>();
+	for (const e of contextEntries) {
+		if (e.type === "context_edit" && e.targetId) latestEdit.set(e.targetId, e);
+	}
+	for (let i = contextEntries.length - 1; i >= 0; i--) {
+		const e = contextEntries[i];
+		if (e.type !== "message" || e.message?.role !== "assistant") continue;
+		if (e.message.stopReason === "error" || e.message.stopReason === "aborted") continue;
+		if ((e.id ? latestEdit.get(e.id) : undefined)?.replacement === null) continue;
+		const provider = e.message.provider;
+		const modelId = e.message.model;
+		return typeof provider === "string" && provider !== "" && typeof modelId === "string" && modelId !== ""
+			? { provider, modelId }
+			: undefined;
+	}
+	return undefined;
 }
 
 /** The five fields pi's built-in footer sums (`usage-totals.js:createUsageTotals`), plus the two cells it derives. */
@@ -119,11 +214,8 @@ export default function (pi: ExtensionAPI) {
 	let lastTpsText: string | null = null;
 	let lastTtftText: string | null = null;
 
-	// Install custom footer once at startup. Data comes from footerData
-	// (branch, extensionStatuses) and ctx (model, context, usage).
 	pi.on("session_start", async (_event, ctx) => {
-		// Resume: session already has assistant history → show placeholders immediately (no flicker)
-		// New instance (no assistant yet) stays clean like Pi default.
+		// Resumed sessions show placeholders at once (no flicker); new ones stay clean.
 		try {
 			const entries =
 				(
@@ -133,18 +225,119 @@ export default function (pi: ExtensionAPI) {
 		} catch {}
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			tuiRef = tui;
-			// Cache for entries-derived totals — granularity = entries source, not per
-			// display item. Keyed by (session, entry count): the log is append-only and
-			// `getEntries()` returns all of it, so a fixed length means a fixed set —
-			// except across sessions, where a fork can produce the same count with
-			// different entries. pi rebuilds the footer per session, but that is pi's
-			// behaviour; the session id makes it ours.
-			let cachedKey = "";
-			let cached: SessionTotals = sumSessionTotals([]);
+			// Unified footer cache (see FooterCacheKey). Identity semantics are pi's:
+			// in-place mutation of a model/entry object does not invalidate — exactly
+			// as the built-in footer's `limitsModel ===` check behaves.
+			let cachedKey: FooterCacheKey | null = null;
+			let cachedPayload: CachedFooterData | null = null;
+			let cachedCaptured: RoutedIdentity | undefined;
+			// A resolved virtual model is not a physical identity — pi's
+			// `getPhysicalModel` returns undefined for one, and so does this.
+			const lookupPhysicalModel = (provider: string, modelId: string): unknown => {
+				try {
+					const registry = ctx.modelRegistry as unknown as { find?: (p: string, id: string) => unknown } | undefined;
+					if (typeof registry?.find !== "function") return undefined;
+					const found = registry.find(provider, modelId);
+					return found && typeof found === "object" && (found as { api?: unknown }).api !== "pi-virtual"
+						? found
+						: undefined;
+				} catch {
+					return undefined;
+				}
+			};
 			return {
 				invalidate() {},
 				dispose: footerData.onBranchChange(() => tui.requestRender()),
 				render(width: number): string[] {
+					// Snapshot the key once per render; thinkingLevel, git branch, cwd and
+					// the model/provider display stay live — only totals, ctxUsage and
+					// sessionName are cached.
+					const manager = ctx.sessionManager;
+					const sessionId = (manager as unknown as { getSessionId?(): string }).getSessionId?.() ?? "";
+					const leafId = (manager as unknown as { getLeafId?(): string | null }).getLeafId?.() ?? "";
+					const model = ctx.model;
+					const isVirtual = model?.api === "pi-virtual";
+					let fetchedEntries: SessionEntryLike[] | undefined;
+					let entryCount: number;
+					if (typeof (manager as unknown as { getEntryCount?: unknown }).getEntryCount === "function") {
+						// Excluded from ReadonlySessionManager's Pick type but present at
+						// runtime (pi 1.8+ SessionManager.getEntryCount).
+						entryCount = (manager as unknown as { getEntryCount(): number }).getEntryCount();
+					} else {
+						// No O(1) probe: count the fetched array and reuse it for the sum.
+						fetchedEntries = (manager as unknown as { getEntries?(): SessionEntryLike[] }).getEntries?.() ?? [];
+						entryCount = fetchedEntries.length;
+					}
+					const hasRegistryFind =
+						typeof (ctx.modelRegistry as unknown as { find?: unknown } | undefined)?.find === "function";
+					// Why routed is compared apart from the five fields: a registry swap
+					// must miss without recapturing — the captured identity is still the
+					// latest successful response, only its physical resolution moved.
+					// One `find` per render serves both the compare and, on miss, the new key.
+					const fiveFieldsMatch =
+						cachedKey !== null &&
+						cachedPayload !== null &&
+						cachedKey.sessionManager === manager &&
+						cachedKey.sessionId === sessionId &&
+						cachedKey.leafId === leafId &&
+						cachedKey.entryCount === entryCount &&
+						cachedKey.model === model;
+					let routedRef: unknown;
+					let ctxUsageUncacheable = false;
+					let hit = false;
+					if (fiveFieldsMatch && cachedKey && cachedPayload) {
+						if (!isVirtual) {
+							hit = true;
+						} else if (!hasRegistryFind) {
+							// No fingerprint can guard ctxUsage, so read it live per render.
+							ctxUsageUncacheable = true;
+							hit = true;
+						} else if (cachedCaptured) {
+							routedRef = lookupPhysicalModel(cachedCaptured.provider, cachedCaptured.modelId);
+							hit = routedRef === cachedKey.routedRef;
+						} else {
+							hit = cachedKey.routedRef === undefined;
+						}
+					}
+					let totals: SessionTotals;
+					let sessionName: string | null;
+					let ctxUsage: ContextUsageLike | undefined;
+					if (hit && cachedPayload) {
+						totals = cachedPayload.totals;
+						sessionName = cachedPayload.sessionName;
+						if (ctxUsageUncacheable) {
+							ctxUsage = (ctx as unknown as { getContextUsage?(): ContextUsageLike | undefined }).getContextUsage?.();
+							// Write the live value back so a later hit (e.g. find restored with
+							// no routed fingerprint) serves fresh ctxUsage, not miss-time stale.
+							cachedPayload.ctxUsage = ctxUsage;
+						} else ctxUsage = cachedPayload.ctxUsage;
+					} else {
+						const entries =
+							fetchedEntries ?? (manager as unknown as { getEntries?(): SessionEntryLike[] }).getEntries?.() ?? [];
+						totals = sumSessionTotals(entries);
+						sessionName = (manager as unknown as { getSessionName?(): string | null }).getSessionName?.() ?? null;
+						ctxUsage = (ctx as unknown as { getContextUsage?(): ContextUsageLike | undefined }).getContextUsage?.();
+						let captured: RoutedIdentity | undefined;
+						if (!isVirtual) {
+							routedRef = undefined;
+						} else if (fiveFieldsMatch) {
+							// Routed compare missed: captured identity and the `find` result
+							// above are reused as-is — recapturing would change nothing.
+							captured = cachedCaptured;
+						} else {
+							// Capture intentionally runs even without find (miss path) so
+							// restoration can fingerprint; the uncacheable-hit write-back
+							// above keeps the payload fresh meanwhile.
+							captured = captureRouted(entries, manager);
+							routedRef =
+								captured && hasRegistryFind ? lookupPhysicalModel(captured.provider, captured.modelId) : undefined;
+						}
+						cachedCaptured = captured;
+						cachedKey = { sessionManager: manager, sessionId, leafId, entryCount, model, routedRef };
+						cachedPayload = { totals, ctxUsage, sessionName };
+					}
+					const { input, output, cacheRead, cacheWrite, cost, latestCacheHit, aggregated } = totals;
+
 					// --- pwd line (official logic) ---
 					let pwd: string = ctx.sessionManager.getCwd();
 					// Official footer guards a missing HOME (container/service shells):
@@ -162,31 +355,10 @@ export default function (pi: ExtensionAPI) {
 					}
 					const branch = footerData.getGitBranch();
 					if (branch) pwd = `${pwd} (${branch})`;
-					const sessionName = (ctx.sessionManager as unknown as { getSessionName(): string | null }).getSessionName?.();
 					if (sessionName) pwd = `${pwd} • ${sessionName}`;
 
 					// --- statsLeft: token counts + TPS/TTFT + context ---
-					const entries: SessionEntryLike[] =
-						(ctx.sessionManager as unknown as { getEntries(): SessionEntryLike[] }).getEntries?.() ?? [];
-					// Keyed by session + entry count. Within one session the count is enough
-					// (pi 1.8.0 session-manager.ts:1148 — entries are append-only — and
-					// getEntries() returns the whole log, not the leaf path, so switching
-					// branches moves a pointer rather than swapping the set under a fixed
-					// length); across sessions a fork can hand us the same count with
-					// different entries. The ₊ state is a function of the same content.
-					const key = `${(ctx.sessionManager as unknown as { getSessionId?(): string }).getSessionId?.() ?? ""}#${entries.length}`;
-					if (key !== cachedKey) {
-						cached = sumSessionTotals(entries);
-						cachedKey = key;
-					}
-					const { input, output, cacheRead, cacheWrite, cost, latestCacheHit, aggregated } = cached;
-					const ctxUsage = (
-						ctx as unknown as { getContextUsage(): { percent: number | null; contextWindow: number } | null }
-					).getContextUsage?.();
-					const contextWindow =
-						ctxUsage?.contextWindow ??
-						(ctx as unknown as { model?: { contextWindow: number } }).model?.contextWindow ??
-						0;
+					const contextWindow = ctxUsage?.contextWindow ?? model?.contextWindow ?? 0;
 					const pct = ctxUsage?.percent ?? 0;
 
 					// Mirrors Pi's footer.js:formatTokens — single space join is Pi Native
