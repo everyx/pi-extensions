@@ -93,11 +93,42 @@ TPS/TTFT 由 turn 级状态（`tps.ts`）算出，不是条目汇总的产物—
 这个口径，也就无从被 `₊` 标记。
 
 不自己触发重渲染：pi 在 `entry_appended` 收到 `type:"usage"` 时会 `requestRender()`。
-汇总有缓存，键是 **`sessionId` + 条目数**：在一份会话里条目数就够（日志 append-only、
-`getEntries()` 返回整份日志而非 leaf 路径，所以分支切换只移动 leaf 指针、不改变条目
-集合，每次追加必然改变条目数），但跨会话时 fork 可以造出「条目数相同、内容不同」。
-pi 自己每次会话都重建 footer，靠的正是这一点——把 `sessionId` 放进键，这条正确性
-就不再依赖仓外行为。
+
+**footer 缓存与内置 footer 对齐**：内置 footer 本来就缓存整份扫描
+（`1.8.0 footer.js:getSessionStats`，键为 session + sessionId + leafId +
+entryCount + limitsModel，逐字段 `===`）——每击一次键重渲染只读缓存。我们的缓存是它的
+镜像并多带它没有的两项状态（本包独有的汇总之外，还有 sessionName 与合并到 ctxUsage
+的一次求值），键为 `{sessionManager, sessionId, leafId, entryCount, selected model,
+routedRef}`，全部按引用比较、永不 stringify：model 是个对象，拼进字符串只会得到
+`[object Object]` 式的假键。
+
+虚拟模型（`api === "pi-virtual"`）的 context window 不在它自己身上，而在它路由到的
+物理模型身上，所以键里要多一个指纹 `routedRef`：miss 时从投影条目里捕获最近一次
+成功响应的 provider/model（`context_edit` 把某条响应 `replacement: null` 掉之后它就
+不再算数——与 pi 的 `findLatestResponse` + 投影语义一致），再用 `modelRegistry.find`
+把它解析成物理模型引用存进键。命中判定每帧重新解析这一次引用比对：注册表换了新的
+物理模型对象（models.json 组合出的模型每次 `find` 都是新引用）就 miss——这正是内置
+footer 在同类宿主上的行为（`limitsModel ===` 永远不成立），我们退化到与它一致，而不是
+更差。捕获只在五字段 miss 时发生：注册表换引用只 miss、不重新捕获（捕获身份没变，
+变的只是它的物理解析），每次渲染至多一次 `find`。
+
+身份语义与内置一致：就地修改某个 model/entry 对象不使缓存失效，换引用才失效。
+分支切换移动的是 leaf 指针（`getEntries()` 返回整份日志），所以 leafId 进键才能让
+分支切换触发重算，哪怕条目数没变。流式生成期间的半截 assistant 不进
+`agent.state.messages`（pi 只把它放 `streamingMessage`，`message_end` 才 push），故
+routed 身份只在条目 append 边界变化，缓存无需按空闲状态绕行。
+
+宿主缺失接口时逐级降级：
+
+| 缺失 | 降级 | 影响 |
+|---|---|---|
+| `getEntryCount`（不在 `ReadonlySessionManager` 的 Pick 类型里、运行时 1.8+ 有） | 每帧取条目数组，用其长度作 entryCount 并复用同一数组求汇总 | 只影响成本 |
+| `getLeafId` | leafId 恒 `""` | leaf 移动在别的键字段变动前不可见（已知限制，测试钉住） |
+| `getSessionName` / `getContextUsage` | 恒 `null` / `undefined`（context 格回落到 model 的窗口） | 只影响显示 |
+| `modelRegistry.find`（虚拟模型） | ctxUsage 无指纹可守，每帧实时读取；汇总与 sessionName 仍走缓存 | 只影响成本 |
+| `buildContextEntries`（不存在、抛错或返回非数组） | `getBranch()`（当前 leaf 路径）→ 已取条目（整份日志，最后手段） | 影响正确性：整份日志可能含离支/pre-compaction 条目，指纹到错误的物理模型，故只作兜底；返回非数组同样落到下一级，而返回空但合法的投影不降级（捕获不到就 captures none，不回退到 pre-compaction 模型） |
+
+捕获在任何一级都走同一条规则：跳过 error/aborted 响应与被 `context_edit` null 掉的响应。
 
 **仍与 pi 不同的两处**（都不是本次引入，且扩展侧目前没有对应接口）：
 
@@ -115,6 +146,8 @@ pi 自己每次会话都重建 footer，靠的正是这一点——把 `sessionI
 footer 口径用假 footer 渲染真文本断言（`test/fake-footer.ts`）：四类条目各自计入、
 CH 取最后一条 / `pt=0` 清空 / 被 `type:"usage"` 拉不走、`₊` 只落在 `↑↓R W $`、
 追加 `type:"usage"` 条目后下一帧即生效。
+缓存键与降级矩阵由 `footer-cache.test.ts` 钉住（warm→snapshot→delta 协议：
+命中零扫描、虚拟模型的 `find`/捕获次数、缺失接口的降级行为）。
 扩展接线属 pi 事件面，靠单测 TurnMetrics 覆盖核心逻辑 + 人工 TUI 冒烟
 （`pi` 运行中观察 footer）。
 
