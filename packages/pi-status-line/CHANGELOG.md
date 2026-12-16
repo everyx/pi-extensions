@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/everyx/pi-extensions/compare/pi-status-line-v1.1.0...pi-status-line-v1.1.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **pi-status-line:** cache footer session stats instead of rescanning per keystroke ([d2ebd5d](https://github.com/everyx/pi-extensions/commit/d2ebd5d317aa16600d73516ba4fd3ff7b272aefa)), refs [#93](https://github.com/everyx/pi-extensions/issues/93)
+
 ## [1.1.0](https://github.com/everyx/pi-extensions/compare/pi-status-line-v1.0.6...pi-status-line-v1.1.0) (2026-12-04)
 
 
