@@ -124,10 +124,14 @@ session: /path/...jsonl
 
 ```
   ● Agents (done 1/3 · 2 running · 1 idle)
-  ⠋ @max — 检查 CI 配置 (42.0s)
-  ‖ @zoe — 驻留探索代理
+  ⠋ @max — 检查 CI 配置 (anthropic/claude-sonnet-4 · high · 42.0s)
+  ‖ @zoe — 驻留探索代理 (anthropic/claude-sonnet-4 · high)
 ```
 
+- **标题行后缀**：身份 meta 在前、live state 在后，合并为标题行上单个 muted `(...)` 组（` · ` 分隔）；身份 meta 取自每行解析后的 `agent.model`（canonical `provider/id`）与 `agent.thinking`，缺失或空白的那一段省略（不带多余分隔符），状态词按 `running` 计时 / `idle` 无状态词 / `queued` / `failed` / `stopped` / `done` 排列；整行不增加行数。
+- **嵌套行的身份 meta 走树遥测**：`add` 事件增加可选的 `model`/`thinking` 字段（旧上报方不带字段仍合法；解析时只接受 trim 后非空的字符串，其余忽略），逐跳转发原样保留；遥测 `add`、`startSpawn`、完成态 `add` 与 `widgetSurface.setStatus`（按 agent 查找后携带）都要传入；`AgentWidget.addNested` 传给 widget 的 upsert（非空替换、省略保留，支持后补）。
+- **窄终端/长值**：状态包装放不下时状态整段丢弃（宽度安全优先，这是无 meta 时不再与旧格式逐字节一致的唯一例外）；状态优先于身份 meta，meta 按头截断且给标题留最少 8 列，长模型可能盖住 thinking（刻意优先级）。
+- **运行期 reload 升级注意**：此特性不做旧停车对象的迁移。从没有本代码的版本升级后，它只在新启动的 pi 进程里生效；已有会话跨版本 `/reload` 时，`globalThis` 上接手的仍是旧模块创建的 widget/tree 对象（旧方法不读写 `meta` 与遥测字段），直到重启 pi 才生效。一旦运行的是本代码，`/reload` 正常交接（meta 随对象保留，新上报照常携带）。
 - 跟踪所有 spawn 的 agent；完成后非 persistent 移除、persistent 转 idle 驻留保持可寻址
 - 非 persistent 完成/停止立即移除——完成结果由通知卡承担；**persistent 完成后保留 idle 行**（可寻址性可见，‖ 标记，不参与进度计数，可被 agent_stop 移除）
 - 嵌套行（tree telemetry）用 **upsert** 而非 add：同一个 persistent 后代会上报多次（spawn 落定 = running，驻留 = idle，**每次被唤醒 = running**，醒来一轮跑完 = idle），后续几次都是状态变更不是重复——`add` 对已知 id 是 no-op，用它会让该行永远转圈；而**上报过 idle 之后仍要保留 `tracked`**，否则它的 activity 事件会被整批丢掉，行就空在那里
@@ -191,7 +195,7 @@ queued → running ──→ completed（通知）
 - **扩展 reload 不杀子代理，而是交接**：`/reload` 不重启 pi —— 它在旧 runner 上派发 `session_shutdown(reason="reload")`，作废该 runner，再以空模块缓存重新 import 模块，同进程起第二个实例。子代理是独立的 `pi` 进程，唯一的拴绳是 stdio 管道，所以它们能否活过来只取决于「还有没有人持有那个对象」。因此把 registry / liveTree / widget / pending 停在 `globalThis`（`state.ts`），旧实例只**解绑**（不再画、不再持 pi 句柄），新实例在 `session_start(reason="reload")` 接手并把它们重新指向自己——`pi` 句柄与 UI 宿主（`widget`/`pending` 的 `rebind`）是唯一会陈旧的两样东西；registry 的出向缝（notify / getWidget）本来就是只读 `shared()` 的模块闭包，不需要重接。交接窗口内到达的完成报告进 `deferred`，接手时重放——子代理恰好在 reload 期间结束是常态，不是丢报告的理由
   - **只在 reload 存活**：`quit` 以及会话切换（`new` / `resume` / `fork`）都会结束这些子代理所属的对话，照旧停掉（此前 `new`/`resume`/`fork` 是直接忽略 → 孤儿）
   - **兜底**：旧实例留下 `ORPHAN_GRACE_MS`（120s）定时器，届时仍无人接手（新版本不再包含本扩展，或模块加载失败）就停掉——那之后它们活着也没人读得到
-  - **代价**：接手过来的是**旧代码**。已在跑的子代理继续按 reload 前的逻辑跑完，新 spawn 的才用新代码——同进程接管的固有属性
+  - **代价**：接手过来的是**旧代码**。已在跑的子代理继续按 reload 前的逻辑跑完，只有重新 import 的模块入口用新代码；跨版本升级时停在 `globalThis` 上的旧 widget/tree 对象仍是旧方法（新 spawn 也不会上报身份 meta），见「运行期 reload 升级注意」
   - **上行遥测可丢，完成报告不可丢**：交接窗口（`s.ui` 已清空、新实例未接手）里 `report()` 是 no-op。丢的只是显示帧——下一帧覆盖它，祖先行消失时 `liveTree` 的级联会一并摘掉，**自己能好**；所以**故意不缓冲**（重放一帧 `add` 时那个孙代理可能已经死了，反而造出过期行）。完成报告不同：模型没有第二个来源，所以进 `deferred` 重放
   - 遥测那条的**触发条件很窄**：只有**正在被 reload 的那个进程**本身有父进程时才走上行通道——root（`hasParent=false`）的 `add`/`activity`/`remove` 在 `report()` 之前就 return。而子代理跑 `pi --mode rpc`、没有 TUI，运行中不会被 reload；唯一的理论路径是子进程里另装了注册 `ctx.reload()` 命令的第三方扩展、父代理又恰好给它发那个命令——即使命中，丢的也只是交接窗口里的几帧显示（正常几十毫秒；`/reload` 顺带装包时窗口是秒级，上面的兜底定时器就是为这种长窗口留的）
   - 宿主崩溃时子代理仍经 stdin EOF 自动退出；所有清理都绑定在**各自进程**的事件上，多 pi 实例互不干扰
@@ -477,7 +481,7 @@ I-c/I-d 靠三层守：队列项离队即取消（`onLeave` 摘监听、`signal.
 
 **显示**（`queued` 是 `pi-ui` `WidgetStatus` 的一个状态，见 pi-ui SPEC）：
 
-- 行：`⧗ @max — deep scan (queued)` + 活动行 `queued (2 ahead)`。无 spinner（它没在工作）、图标与 meta 走 `muted`（标题色与其它行一致，行不是整体变暗）、**不算终态**（`done n/total` 不把它记成完成/失败），标题 meta 另计一段 `n queued`。
+- 行：`⧗ @max — deep scan (anthropic/claude-sonnet-4 · high · queued)` + 活动行 `queued (2 ahead)`（身份 meta 缺失时为 `⧗ @max — deep scan (queued)`）。无 spinner（它没在工作）、图标与 meta 组走 `muted`（标题色与其它行一致，行不是整体变暗）、**不算终态**（`done n/total` 不把它记成完成/失败），标题 meta 另计一段 `n queued`。
 - 位置在**每次 pump 之后整体刷新**（`refreshQueueNotes()`：一个队列项的前面有几个，就写几个），不是每处手写减一。
 - **不写上行遥测**：一个还没启动的代理没有任何状态可上报，所以嵌套场景里根 widget 看不到孙代理的排队（只有它自己那一层的插件进程知道）。
 

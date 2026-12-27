@@ -220,7 +220,7 @@ describe("the quota queue — agent_spawn's third return path", () => {
 		// who keeps an ancestor upright, and a waiting agent is not alive).
 		assert.deepEqual(shared().liveTree.liveIds(), ["busy"]);
 		const lines = h.lines().join("\n");
-		assert.match(lines, /\(queued\)/, "the row says it is waiting");
+		assert.match(lines, /\(off · queued\)/, "the row says it is waiting and carries resolved identity meta");
 		assert.match(lines, /queued \(0 ahead\)/);
 	});
 

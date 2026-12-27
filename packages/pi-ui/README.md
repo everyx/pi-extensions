@@ -11,7 +11,7 @@ Packages import per-module deep paths: `@everyx/pi-ui/card.js` (note: published 
 | `widget.js` | `StatusWidget` — live status rows (agents widget) |
 | `spinner.js` | `Spinner`, `durationMeta` / `formatDuration`; re-exports `clipTail` / `safeTitle` |
 | `ticker.js` | `ticker` — periodic timer helper |
-| `width.js` | width safety — `safeTitle`, `clipTail`, `capPlain`, `structRow` |
+| `width.js` | width safety — `safeTitle`, `clipTail`, `capPlain`, `structRow`, `fitMetaRow`, `normalizeMeta` |
 | `context.js` | context-stash helpers (stash large payloads out of LLM context) |
 | `preview-runtime.js` | dev-only preview runtime (storybook) |
 

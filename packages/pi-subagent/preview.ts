@@ -180,6 +180,9 @@ interface WidgetAgent {
 	/** Offset (ms) behind the round start — elapsed grows from here. */
 	startedOffset?: number;
 	activity?: AgentActivity;
+	/** Resolved identity shown on the row's title line. */
+	model?: string;
+	thinking?: string;
 	/** Persistent agent completed → idle row (muted, zero-token wait). */
 	idle?: boolean;
 	/** This phase the agent leaves the widget — `result` feeds the progress meta. */
@@ -322,12 +325,21 @@ const widgetUi = {
 	},
 } as never;
 const widget = new AgentWidget(widgetUi as never);
-const fakeAgent = (agentId: string, label: string, startedAt: number, activity: unknown) =>
+const fakeAgent = (
+	agentId: string,
+	label: string,
+	startedAt: number,
+	activity: unknown,
+	model?: string,
+	thinking?: string,
+) =>
 	({
 		agentId,
 		label,
 		startedAt,
 		status: "running",
+		...(model ? { model } : {}),
+		...(thinking ? { thinking } : {}),
 		getLatestActivity: () => activity,
 	}) as unknown as AgentProcess;
 const widgetState = new Set<string>();
@@ -360,7 +372,7 @@ function syncWidget(agents: WidgetAgent[] | undefined): void {
 		widgetState.add(a.id);
 		// 1:1 with the real registry: background settles add a running row;
 		// a foreground resident registers as idle (idle from birth).
-		widget.add(fakeAgent(a.id, a.label, started, a.activity), a.idle ? "idle" : "running");
+		widget.add(fakeAgent(a.id, a.label, started, a.activity, a.model, a.thinking), a.idle ? "idle" : "running");
 	}
 }
 
@@ -384,7 +396,16 @@ const pathA: LifecyclePath = {
 			name: "a1 started",
 			ticks: 19,
 			stream: [{ kind: "agent", args: args, details: details({}), isPartial: false }],
-			widget: [{ id: "max", label: "检查 CI 配置", startedOffset: 27_500, activity: activityTool }],
+			widget: [
+				{
+					id: "max",
+					label: "检查 CI 配置",
+					startedOffset: 27_500,
+					activity: activityTool,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
+			],
 			status: "working",
 		},
 		{
@@ -415,8 +436,22 @@ const pathA: LifecyclePath = {
 				},
 			],
 			widget: [
-				{ id: "max", label: "检查 CI 配置", startedOffset: 27_500, activity: activityTool },
-				{ id: "zoe", label: "慢查询排查", startedOffset: 12_000, activity: activityThinking },
+				{
+					id: "max",
+					label: "检查 CI 配置",
+					startedOffset: 27_500,
+					activity: activityTool,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
+				{
+					id: "zoe",
+					label: "慢查询排查",
+					startedOffset: 12_000,
+					activity: activityThinking,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
 			],
 			status: "working",
 		},
@@ -463,9 +498,30 @@ const pathA: LifecyclePath = {
 				},
 			],
 			widget: [
-				{ id: "max", label: "检查 CI 配置", startedOffset: 27_500, activity: activityTool },
-				{ id: "zoe", label: "慢查询排查", startedOffset: 12_000, activity: activityThinking },
-				{ id: "kai", label: "审计 reports 表", startedOffset: 3_000, activity: activityTool },
+				{
+					id: "max",
+					label: "检查 CI 配置",
+					startedOffset: 27_500,
+					activity: activityTool,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
+				{
+					id: "zoe",
+					label: "慢查询排查",
+					startedOffset: 12_000,
+					activity: activityThinking,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
+				{
+					id: "kai",
+					label: "审计 reports 表",
+					startedOffset: 3_000,
+					activity: activityTool,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
 			],
 			status: "working",
 		},
@@ -917,7 +973,16 @@ const pathE: LifecyclePath = {
 					},
 				},
 			],
-			widget: [{ id: "max", label: "检查 CI 配置", startedOffset: 27_500, idle: true }],
+			widget: [
+				{
+					id: "max",
+					label: "检查 CI 配置",
+					startedOffset: 27_500,
+					idle: true,
+					model: "anthropic/claude-sonnet-4",
+					thinking: "high",
+				},
+			],
 		},
 		{
 			name: "message wakes",

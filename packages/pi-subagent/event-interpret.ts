@@ -86,6 +86,10 @@ export type AgentTreeEvent =
 			/** Direct parent's agent id (the reporting node). Absent when the
 			 *  reporter predates this field — the row then simply has no parent. */
 			parent?: string;
+			/** Resolved model / thinking level. Absent from older reporters or
+			 *  blank when unknown — the row omits that meta segment. */
+			model?: string;
+			thinking?: string;
 	  }
 	| { op: "activity"; id: string; activity: AgentActivity }
 	| { op: "remove"; id: string; status: WidgetResult };
@@ -281,11 +285,13 @@ function parseTreeEvent(value: unknown): AgentTreeEvent | undefined {
 	const v = value as Record<string, unknown>;
 	if (typeof v.id !== "string" || !v.id) return undefined;
 	switch (v.op) {
-		case "add":
+		case "add": {
 			if (typeof v.label !== "string" || typeof v.startedAt !== "number" || typeof v.depth !== "number") {
 				return undefined;
 			}
 			if (v.status !== "running" && v.status !== "idle") return undefined;
+			const model = typeof v.model === "string" ? v.model.trim() : "";
+			const thinking = typeof v.thinking === "string" ? v.thinking.trim() : "";
 			return {
 				op: "add",
 				id: v.id,
@@ -296,7 +302,10 @@ function parseTreeEvent(value: unknown): AgentTreeEvent | undefined {
 				// Omitted when absent (older reporter) rather than defaulted — an
 				// unknown parent must not be invented.
 				...(typeof v.parent === "string" && v.parent ? { parent: v.parent } : {}),
+				...(model ? { model } : {}),
+				...(thinking ? { thinking } : {}),
 			};
+		}
 		case "activity":
 			return isActivity(v.activity) ? { op: "activity", id: v.id, activity: v.activity } : undefined;
 		case "remove":

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { interpretEvent } from "../event-interpret.js";
 import { AgentWidget, activityToRows } from "../widget.js";
 
@@ -104,12 +105,13 @@ const theme = {
 } as never;
 
 /** A live process stand-in: what the widget needs to draw a row. */
-const agent = (): never =>
+const agent = (overrides: Record<string, unknown> = {}): never =>
 	({
 		agentId: "zoe",
 		label: "reviewer",
 		startedAt: Date.now(),
 		getLatestActivity: () => ({ kind: "tool", name: "bash", args: "pnpm test" }),
+		...overrides,
 	}) as never;
 
 describe("AgentWidget — an idle agent shows no live output", () => {
@@ -178,5 +180,112 @@ describe("AgentWidget — an idle agent shows no live output", () => {
 		const after = lines().join("\n");
 		assert.match(after, /@kid — scan/, "the row stays");
 		assert.doesNotMatch(after, /grep: TODO/, "its running-phase output does not");
+	});
+});
+
+describe("AgentWidget — model · thinking meta", () => {
+	it("local add renders both fields and preserves them across idle/running flips", () => {
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.add(agent({ model: "anthropic/claude-sonnet-4", thinking: "high" }), "running");
+		assert.match(lines().join("\n"), /\(anthropic\/claude-sonnet-4 · high · \d+\.\ds\)/);
+
+		w.setStatus("zoe", "idle");
+		assert.match(lines().join("\n"), /\(anthropic\/claude-sonnet-4 · high\)/);
+		w.setStatus("zoe", "running");
+		assert.match(lines().join("\n"), /\(anthropic\/claude-sonnet-4 · high · \d+\.\ds\)/);
+		w.dispose();
+	});
+
+	it("queued local add keeps identity meta before the queued status word", () => {
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.add(agent({ agentId: "max", label: "task", model: "m", thinking: "high" }), "queued", 2);
+		const out = lines().join("\n");
+		assert.match(out, /@max — task \(m · high · queued\)/);
+		assert.match(out, /queued \(2 ahead\)/);
+		w.dispose();
+	});
+
+	it("omits absent/blank fields without dangling separators", () => {
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.add(agent({ agentId: "a", label: "A", model: "openai/gpt-4o" }), "queued");
+		assert.match(lines().join("\n"), /@a — A \(openai\/gpt-4o · queued\)/);
+		w.add(agent({ agentId: "b", label: "B", thinking: "low" }), "idle");
+		assert.match(lines().join("\n"), /@b — B \(low\)/);
+		w.add(agent({ agentId: "c", label: "C", model: "  ", thinking: "" }), "queued");
+		assert.match(lines().join("\n"), /@c — C \(queued\)/);
+		w.dispose();
+	});
+
+	it("addNested propagates meta, preserves it on idle flip, and backfills/replaces via upsert", () => {
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.addNested({
+			agentId: "kid",
+			label: "scan",
+			startedAt: Date.now(),
+			indent: 1,
+			status: "running",
+			model: "anthropic/claude-sonnet-4",
+			thinking: "high",
+		});
+		assert.match(lines().join("\n"), /@kid — scan \(anthropic\/claude-sonnet-4 · high · \d+\.\ds\)/);
+
+		w.addNested({ agentId: "kid", label: "scan", startedAt: Date.now(), indent: 1, status: "idle" });
+		assert.match(lines().join("\n"), /@kid — scan \(anthropic\/claude-sonnet-4 · high\)/);
+
+		w.addNested({
+			agentId: "kid",
+			label: "scan",
+			startedAt: Date.now(),
+			indent: 1,
+			status: "running",
+			model: "openai/gpt-4o",
+			thinking: "low",
+		});
+		const replaced = lines().join("\n");
+		assert.match(replaced, /\(openai\/gpt-4o · low · \d+\.\ds\)/);
+		assert.ok(!replaced.includes("claude-sonnet-4"));
+
+		// First report without meta, later report backfills it.
+		w.addNested({ agentId: "kid2", label: "late", startedAt: Date.now(), indent: 1, status: "running" });
+		w.addNested({
+			agentId: "kid2",
+			label: "late",
+			startedAt: Date.now(),
+			indent: 1,
+			status: "running",
+			model: "m",
+			thinking: "high",
+		});
+		assert.match(lines().join("\n"), /@kid2 — late \(m · high · \d+\.\ds\)/);
+		w.dispose();
+	});
+
+	it("renders width-safely with a long model and narrow terminals", () => {
+		const { ui, lines } = capture();
+		const w = new AgentWidget(ui);
+		w.add(
+			agent({
+				label: "检查 CI 配置",
+				model: "provider/very-long-model-name-that-keeps-going",
+				thinking: "high",
+			}),
+			"running",
+		);
+		for (const width of [80, 40, 20, 8]) {
+			const row = lines(width).find((line) => line.includes("@zoe"));
+			assert.ok(row, `row at width ${width}`);
+			assert.ok(visibleWidth(row) <= width, `width ${visibleWidth(row)} > ${width}: ${row}`);
+		}
+		assert.match(lines(20).find((line) => line.includes("@zoe")) ?? "", / \(\d+\.\ds\)$/);
+		assert.ok(
+			!lines(8)
+				.find((line) => line.includes("@zoe"))
+				?.includes("("),
+		);
+		w.dispose();
 	});
 });

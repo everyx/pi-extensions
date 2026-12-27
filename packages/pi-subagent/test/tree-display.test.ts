@@ -9,11 +9,17 @@ import { completionReport, createSubtreeDisplay, createTreeTelemetry, type TreeT
 /** Fake widget surface — records what the display applies to it. */
 function fakeWidget() {
 	const calls: string[] = [];
-	const nested: Array<{ agentId: string; parentId?: string; indent: number }> = [];
+	const nested: Array<{
+		agentId: string;
+		parentId?: string;
+		indent: number;
+		model?: string;
+		thinking?: string;
+	}> = [];
 	return {
 		calls,
 		nested,
-		addNested(a: { agentId: string; parentId?: string; indent: number }) {
+		addNested(a: { agentId: string; parentId?: string; indent: number; model?: string; thinking?: string }) {
 			nested.push(a);
 			calls.push(`add:${a.agentId}@${a.indent}`);
 		},
@@ -79,6 +85,26 @@ describe("createSubtreeDisplay", () => {
 		h.openWidget();
 		h.display.onTreeEvent({ ...addAt(1), parent: "a" });
 		assert.equal(h.w.nested[0]?.parentId, "a");
+	});
+
+	it("add carries model/thinking to the widget row and forwarding preserves them", () => {
+		const h = harness();
+		h.openWidget();
+		h.display.onTreeEvent({ ...addAt(1), model: "anthropic/claude-sonnet-4", thinking: "high" });
+		assert.equal(h.w.nested[0]?.model, "anthropic/claude-sonnet-4");
+		assert.equal(h.w.nested[0]?.thinking, "high");
+
+		const f = harness({ hasParent: true });
+		f.openWidget();
+		f.display.onTreeEvent({ ...addAt(1), model: "anthropic/claude-sonnet-4", thinking: "high" });
+		assert.deepEqual(f.forward, [
+			{
+				...addAt(1),
+				depth: 2,
+				model: "anthropic/claude-sonnet-4",
+				thinking: "high",
+			},
+		]);
 	});
 
 	it("activity lands on the row; remove drops the row the live tree reports", () => {
@@ -215,6 +241,28 @@ describe("createTreeTelemetry — the upward channel", () => {
 		assert.equal(events.at(-1)?.op, "activity");
 	});
 
+	it("add carries trimmed model/thinking and omits blank values", () => {
+		const { events, tree } = upChannel();
+		tree.add({ ...kid, model: " anthropic/claude-sonnet-4 ", thinking: " high " }, "running");
+		assert.deepEqual(events.at(-1), {
+			op: "add",
+			id: "kid",
+			label: "scan",
+			startedAt: 1,
+			depth: 1,
+			status: "running",
+			parent: "abe",
+			model: "anthropic/claude-sonnet-4",
+			thinking: "high",
+		});
+
+		tree.add({ ...kid, agentId: "kid2", model: "   ", thinking: "" }, "running");
+		const blank = events.at(-1);
+		assert.ok(blank && blank.op === "add");
+		assert.ok(!("model" in blank));
+		assert.ok(!("thinking" in blank));
+	});
+
 	it("a wake reports running again, and the following activity still gets through", () => {
 		const { events, tree } = upChannel();
 		tree.add(kid, "idle");
@@ -271,6 +319,8 @@ describe("createTreeTelemetry — the upward channel", () => {
 				// Deliberately not "now": an invented timestamp would be invisible in
 				// the report until a row has to be built from it.
 				startedAt: 1_000,
+				model: "anthropic/claude-sonnet-4",
+				thinking: "high",
 				sendMessage: async () => true,
 				stoppedByControl: false,
 				stop: async () => {},
@@ -286,6 +336,9 @@ describe("createTreeTelemetry — the upward channel", () => {
 		// The report carries the agent's real start: the row above may have to
 		// build itself from this event, and (0.0s) would be a lie.
 		assert.equal((wake[0] as { startedAt?: number }).startedAt, 1_000);
+		const wakeMeta = wake[0] as { model?: string; thinking?: string };
+		assert.equal(wakeMeta.model, "anthropic/claude-sonnet-4");
+		assert.equal(wakeMeta.thinking, "high");
 	});
 
 	it("a root session reports nothing upward (there is nobody above it)", () => {

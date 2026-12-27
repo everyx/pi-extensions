@@ -15,6 +15,7 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { WidgetResult, WidgetRow, WidgetStatus } from "@everyx/pi-ui/widget.js";
 import { StatusWidget } from "@everyx/pi-ui/widget.js";
+import { normalizeMeta } from "@everyx/pi-ui/width.js";
 import type { AgentProcess } from "./agent-process.js";
 import type { AgentActivity } from "./event-interpret.js";
 import { agentTitle } from "./views.js";
@@ -24,6 +25,11 @@ import { agentTitle } from "./views.js";
  *  is the half that has to survive on a narrow terminal. */
 export function queuedRows(ahead: number): WidgetRow[] {
 	return [{ style: "thinking", content: `queued (${ahead} ahead)` }];
+}
+
+/** Identity meta for a widget row: resolved model then thinking, skipping blanks. */
+function agentMeta(model?: string, thinking?: string): string[] | undefined {
+	return normalizeMeta([typeof model === "string" ? model : "", typeof thinking === "string" ? thinking : ""]);
 }
 
 export class AgentWidget {
@@ -49,11 +55,13 @@ export class AgentWidget {
 	 * terminal row status is removed by the widget's terminal cleanup on the
 	 * spot. No-op when the row is already present. */
 	add(agent: AgentProcess, status: "running" | "idle" | "queued" = "running", ahead?: number): void {
+		const meta = agentMeta(agent.model, agent.thinking);
 		this.widget.add({
 			id: agent.agentId,
 			title: agentTitle(agent.agentId, agent.label),
 			startedAt: agent.startedAt,
 			status,
+			...(meta ? { meta } : {}),
 			// idle means there is no live output right now — a fragment left over
 			// from before the pause reads as current work, which is the opposite of
 			// what the row is saying. The name row still carries addressability.
@@ -80,14 +88,19 @@ export class AgentWidget {
 		status: "running" | "idle";
 		/** Direct parent's agent id — absent when the reporter predates the field. */
 		parentId?: string;
+		/** Resolved identity carried by telemetry — absent from older reporters. */
+		model?: string;
+		thinking?: string;
 	}): void {
 		const idle = agent.status === "idle";
+		const meta = agentMeta(agent.model, agent.thinking);
 		this.widget.upsert({
 			id: agent.agentId,
 			title: agentTitle(agent.agentId, agent.label),
 			startedAt: agent.startedAt,
 			status: idle ? "idle" : "running",
 			indent: agent.indent,
+			...(meta ? { meta } : {}),
 			// Same rule as add(): a descendant reported idle keeps its activity
 			// lines from the running phase otherwise, because upsert() only replaces
 			// rows it is given. Empty is explicit here — undefined would keep them.

@@ -260,7 +260,18 @@ function widgetSurface(): WidgetSurface {
 			// The real start time, not `Date.now()`: a row that has to be built from
 			// this report would otherwise show (0.0s) — a wrong number that today
 			// only goes unnoticed because an existing row keeps its own.
-			if (agent) s.tree.add({ agentId, label: agent.label, startedAt: agent.startedAt ?? Date.now() }, status);
+			if (agent) {
+				s.tree.add(
+					{
+						agentId,
+						label: agent.label,
+						startedAt: agent.startedAt ?? Date.now(),
+						model: agent.model,
+						thinking: agent.thinking,
+					},
+					status,
+				);
+			}
 		},
 		setQueueNote: (agentId, ahead) => w?.setQueueNote(agentId, ahead),
 		setRunning: (agentId, startedAt) => w?.setRunning(agentId, startedAt),
