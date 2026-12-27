@@ -54,10 +54,10 @@ export const TOOL_COPY = {
 		paramDescriptions: {
 			model:
 				"Model for the sub-agent — provider/modelId or fuzzy name. " +
-				"Omit to inherit yours; only switch when the task needs a different model.",
+				"Omit for the default; switch only when the task needs a different model.",
 			thinking:
 				'Reasoning intensity ("off"…"max"). ' +
-				"Omit to inherit yours; only change it when the task needs a different depth.",
+				"Omit for the default; change only when the task needs a different depth.",
 			tools: "Tool allowlist. Omit to grant all; for read-only exploration restrict to read/grep/find/ls.",
 			timeoutMs:
 				"Optional wall-clock deadline for the whole task, in ms. Omit for no limit. " +

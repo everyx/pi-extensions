@@ -23,6 +23,25 @@ describe("buildChildArgs — how the child pi is launched", () => {
 		assert.ok(!args.includes("--session-dir"), "one source for where the session lives");
 	});
 
+	it("carries selected model / thinking alongside a resumed session", () => {
+		const args = buildChildArgs({
+			label: "probe",
+			resumeSessionPath: "/tmp/sessions/old.jsonl",
+			model: "p/m",
+			thinking: "high",
+		});
+		assert.deepEqual(args, [
+			"--model",
+			"p/m",
+			"--thinking",
+			"high",
+			"--name",
+			"probe",
+			"--session",
+			"/tmp/sessions/old.jsonl",
+		]);
+	});
+
 	it("carries the model / thinking / tool restrictions through", () => {
 		const args = buildChildArgs({
 			label: "probe",

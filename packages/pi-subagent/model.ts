@@ -1,9 +1,13 @@
 /**
- * pi-subagent — model resolution.
+ * pi-subagent — model selection and spawn defaults.
  *
- * Resolve a user-provided model spec against the ModelRegistry.
- * Supported forms:
- *   - undefined      → inherit parent session model (no lookup)
+ * Resolve the model and thinking level for one spawn:
+ *   - explicit agent_spawn params win,
+ *   - then the process-wide PI_SUBAGENT_MODEL / PI_SUBAGENT_THINKING defaults,
+ *   - otherwise inherit the parent session's current values.
+ *
+ * Model specs:
+ *   - undefined      → inherit the parent session model (no lookup)
  *   - "name"         → match by model id (any provider) — case-insensitive substring
  *   - "provider/id"  → prefer exact provider, then loose match
  *
@@ -12,6 +16,11 @@
  */
 
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export const SUBAGENT_MODEL_ENV = "PI_SUBAGENT_MODEL";
+export const SUBAGENT_THINKING_ENV = "PI_SUBAGENT_THINKING";
 
 export interface ResolvedModel {
 	/** Canonical "provider/id" string to pass to the child pi, or undefined to inherit. */
@@ -78,4 +87,79 @@ export function resolveModel(
 	return {
 		error: `Model "${originalModel}" not available.`,
 	};
+}
+
+export interface SpawnSelectionInput {
+	registry: ModelRegistry;
+	parentModel?: ModelLite | null;
+	parentThinking?: string;
+	paramModel?: string;
+	paramThinking?: string;
+	envModel?: string;
+	envThinking?: string;
+}
+
+export type SpawnSelection =
+	| { ok: true; model?: string; thinking?: string }
+	| { ok: false; error: string; detail: string };
+
+/**
+ * Pick the model and thinking level for one spawn.
+ *
+ * Each dimension is independent: an explicit param skips the env value for
+ * that dimension only, so an invalid env value never poisons a dimension the
+ * caller overrode (and still fails one it did not). Env values are trimmed;
+ * blank means unset. Validation is fail-loud: a bad env default produces a
+ * spawn error rather than silently changing cost/quality via fallback. The
+ * LLM-facing `error` stays concise while `detail` is self-contained because
+ * tool cards read only `details.error`.
+ */
+export function resolveSpawnSelection(input: SpawnSelectionInput): SpawnSelection {
+	let model: string | undefined;
+	if (input.paramModel !== undefined) {
+		const resolved = resolveModel(input.registry, input.parentModel, input.paramModel);
+		if (resolved.error) return { ok: false, error: resolved.error, detail: resolved.error };
+		model = resolved.model;
+	} else {
+		const envModel = input.envModel?.trim();
+		if (envModel) {
+			const resolved = resolveModel(input.registry, input.parentModel, envModel);
+			if (resolved.error) {
+				const error = resolved.error.startsWith("No models")
+					? `${SUBAGENT_MODEL_ENV}="${envModel}": ${resolved.error}`
+					: `${SUBAGENT_MODEL_ENV}="${envModel}" is not available.`;
+				return {
+					ok: false,
+					error,
+					detail: `${error} Fix ${SUBAGENT_MODEL_ENV}, or unset it to inherit the parent model.`,
+				};
+			}
+			model = resolved.model;
+		} else {
+			model = resolveModel(input.registry, input.parentModel, undefined).model;
+		}
+	}
+
+	let thinking: string | undefined;
+	if (input.paramThinking !== undefined) {
+		thinking = input.paramThinking;
+	} else {
+		const envThinking = input.envThinking?.trim();
+		if (envThinking) {
+			const normalized = envThinking.toLowerCase();
+			if (!THINKING_LEVELS.includes(normalized as (typeof THINKING_LEVELS)[number])) {
+				const error = `${SUBAGENT_THINKING_ENV}="${envThinking}" is not a valid thinking level.`;
+				return {
+					ok: false,
+					error,
+					detail: `${error} Valid values: ${THINKING_LEVELS.join(", ")}.`,
+				};
+			}
+			thinking = normalized;
+		} else {
+			thinking = input.parentThinking;
+		}
+	}
+
+	return { ok: true, model, thinking };
 }
