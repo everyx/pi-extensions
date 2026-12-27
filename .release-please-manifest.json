@@ -1,8 +1,8 @@
 {
-	"packages/pi-subagent": "1.11.1",
-	"packages/pi-ui": "1.5.0",
-	"packages/pi-web-tools": "1.4.2",
-	"packages/pi-read-doc": "1.1.5",
+	"packages/pi-subagent": "1.12.0",
+	"packages/pi-ui": "1.6.0",
+	"packages/pi-web-tools": "1.4.3",
+	"packages/pi-read-doc": "1.1.6",
 	"packages/pi-sleep-guard": "1.0.2",
 	"packages/pi-status-line": "1.1.1"
 }

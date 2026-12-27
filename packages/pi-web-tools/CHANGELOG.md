@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.3](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.4.2...pi-web-tools-v1.4.3) (2026-12-27)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.6.0
+
 ## [1.4.2](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.4.1...pi-web-tools-v1.4.2) (2026-12-09)
 
 

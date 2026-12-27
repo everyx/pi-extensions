@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.5.0...pi-ui-v1.6.0) (2026-12-27)
+
+
+### Features
+
+* **pi-ui, pi-subagent:** show model and thinking on Agents widget rows ([43047eb](https://github.com/everyx/pi-extensions/commit/43047ebf9d2554311be898ccb73b9596ca66b47a))
+
 ## [1.5.0](https://github.com/everyx/pi-extensions/compare/pi-ui-v1.4.1...pi-ui-v1.5.0) (2026-12-09)
 
 
