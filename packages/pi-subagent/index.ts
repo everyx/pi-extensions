@@ -50,7 +50,7 @@ import { canceledWakeResult, notStartedError, queuedSpawnResult, queuedWakeResul
 import { MSG_STATUS_KEY } from "./event-interpret.js";
 import { createLiveChannels } from "./live-output.js";
 import { createLiveTree } from "./live-tree.js";
-import { resolveModel } from "./model.js";
+import { resolveSpawnSelection, SUBAGENT_MODEL_ENV, SUBAGENT_THINKING_ENV, THINKING_LEVELS } from "./model.js";
 import { NOTIFICATION_CUSTOM_TYPE } from "./notification.js";
 import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
@@ -108,6 +108,10 @@ const MY_DEPTH = readDepth(process.env.PI_SUBAGENT_DEPTH);
  *  executes — a child that re-delegates turns one task into an unbounded tree
  *  nobody is watching. Raise it deliberately with PI_SUBAGENT_MAX_DEPTH. */
 const MAX_DEPTH = readDepth(process.env.PI_SUBAGENT_MAX_DEPTH, 1);
+
+/** Default child model/thinking; read once at process start like the other env knobs. */
+const ENV_DEFAULT_MODEL = process.env[SUBAGENT_MODEL_ENV];
+const ENV_DEFAULT_THINKING = process.env[SUBAGENT_THINKING_ENV];
 
 /** How long to let pi hand settle-time messages to the model before deciding a
  *  report was lost — long enough for a queued delivery to land and settle its
@@ -310,7 +314,7 @@ const SpawnPromptField = Type.String();
 const SpawnLabelField = Type.String();
 const SpawnModelField = Type.Optional(Type.String({ description: spawnCopy.paramDescriptions.model }));
 const SpawnThinkingField = Type.Optional(
-	StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"], {
+	StringEnum(THINKING_LEVELS, {
 		description: spawnCopy.paramDescriptions.thinking,
 	}),
 );
@@ -952,13 +956,21 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				const resolved = resolveModel(ctx.modelRegistry, ctx.model, params.model);
-				if (resolved.error) {
+				const selection = resolveSpawnSelection({
+					registry: ctx.modelRegistry,
+					parentModel: ctx.model,
+					parentThinking: pi.getThinkingLevel(),
+					paramModel: params.model,
+					paramThinking: params.thinking,
+					envModel: ENV_DEFAULT_MODEL,
+					envThinking: ENV_DEFAULT_THINKING,
+				});
+				if (!selection.ok) {
 					// Background: render as the status line `Agent <label> start failed:
 					// <reason>` (the id never exists yet — spawn didn't happen).
 					return {
-						content: [{ type: "text", text: resolved.error }],
-						details: { error: resolved.error },
+						content: [{ type: "text", text: selection.error }],
+						details: { error: selection.detail },
 						isError: true,
 					};
 				}
@@ -1007,8 +1019,8 @@ export default function (pi: ExtensionAPI) {
 						ownedByConversation(gen, {
 							agentId,
 							cwd: ctx.cwd,
-							model: resolved.model,
-							thinking: params.thinking ?? pi.getThinkingLevel(),
+							model: selection.model,
+							thinking: selection.thinking,
 							tools: params.tools,
 							label,
 							sessionDir: SUBAGENT_SESSION_DIR,

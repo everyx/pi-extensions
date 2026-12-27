@@ -54,7 +54,7 @@ session: /path/...jsonl
 - header：`⠋/✓/✗` + `agent_spawn` + `"label"` + muted meta——时间从 state 共享；卡片只表达「spawn 是否建成」，agent 的运行状态由 widget 行承担
 - body：混合活动流——prompt 在流头，随后按事件顺序渲染子 agent 会话（Thinking... / 工具调用 / 流式文本）；随输出增长 prompt 与早期活动滚出折叠区
 - footer：仅 `session: <path>`
-- 推理强度：`thinking` 参数（"off"…"max"），省略时继承主会话当前值
+- 推理强度：`thinking` 参数（"off"…"max"），省略时用 `PI_SUBAGENT_THINKING`，未设则继承主会话当前值
 
 **spawn 结果卡**（原地切换）：
 
@@ -150,7 +150,7 @@ notification.ts    — 完成通知 payload 构造（LLM JSON 截断/stash + det
 pending.ts         — 待送达报告行：通知尚未落进转录时的排队显示
 tree-display.ts    — 子树显示面（显示面统一规则锚点：fold/forward/widget 决策 + 计数）
 registry.ts        — AgentRegistry：运行中 Agent 生命周期 + 点对点投递 + 完成策略
-model.ts           — model spec → resolved model（纯函数）
+model.ts           — 模型/思考深度选择（spawn 默认 + model spec 匹配，纯函数）
 types.ts           — 共享协议类型（RenderEvent / SubagentDetails / NotificationDetails）
 render.ts          — 通知卡渲染器（消息面）；格式化直接取自 pi-ui（spinner.js/width.js 正典出口）
 widget.ts          — Agents 状态 widget
@@ -358,6 +358,23 @@ pi 会话是 append-only（`getEntries` 不删条目，`branch()` 只移 leaf）
 **深度上限（2026-10-24，默认 1）**：分工靠结构，不靠模型自律。根会话 `PI_SUBAGENT_DEPTH` 未设 = 0；每次 spawn 用 `childEnv()` 给子进程传 `depth + 1`。`CAN_SPAWN = MY_DEPTH < MAX_DEPTH`，`MAX_DEPTH` 默认 1、可用 `PI_SUBAGENT_MAX_DEPTH` 提高。到顶的子进程**根本不注册 `agent_spawn`**——不是拒绝调用，而是能力不存在：拒绝式设计要模型先花一轮试错，缺工具则是它一开始就只能在手头的工具里做。这与「主 agent 派活、子代理执行」的分工一致（DeepSeek Harness 同默认值，但它保留工具并在运行时上下文里说「到顶了，自己做」；我们进程固定、深度启动即定，所以直接不注册更省）。
 
 `readDepth()` 对空串/负数/小数/非数字一律回退——`Number("")` 是 0，若不特判会让一个空的 `PI_SUBAGENT_MAX_DEPTH` 静默锁死整个会话的委派能力。
+
+### 子代理默认模型与思考深度（2026-12）
+
+`PI_SUBAGENT_MODEL` / `PI_SUBAGENT_THINKING` 设置子代理的默认值，取代「未传参就继承父会话」。两个变量各自对应一个已有 spawn 参数：
+
+| 维度 | 显式参数 | 其次 | 兜底 |
+| --- | --- | --- | --- |
+| model | `params.model` | `PI_SUBAGENT_MODEL`（trim，空/全空白 = 未设） | 父会话 `ctx.model` |
+| thinking | `params.thinking` | `PI_SUBAGENT_THINKING`（trim + 小写，空/全空白 = 未设） | `pi.getThinkingLevel()` |
+
+- **显式参数只跳过对应维度的 env**：优先级逐维独立。显式 model + 非法 env model 成功；显式 thinking + 非法 env thinking 成功；但显式 model 且未传 thinking 时非法 env thinking 仍失败，显式 thinking 且未传 model 时非法 env model 仍失败。
+- **fail-loud**：env model 仍走 `resolveModel` 的注册表匹配，找不到或注册表为空直接让 `agent_spawn` 报错；env thinking 不在 `THINKING_LEVELS` 也报错。不静默回退（回退会悄悄改变成本与质量）。
+- **读一次**：模块加载时捕获原始字符串（不在 import 时校验/抛错），`/reload` 重新 import 时刷新；与其余域环境变量一致。
+- **错误分层**：LLM 可见 `content` 是一句简洁错误，点出变量名与值；`details.error` 自包含（同一错误行 + 修法或合法值），因为卡片只读 `details.error`。显式参数引起的 model 错误保持原文，不带 env 变量名；registry 为空且由 env 请求时同样具名 env。
+- **resume 不特殊处理**：未显式传参时仍按上表（env，否则父会话当前值），不回读会话文件里的模型/思考深度——与 env 出现前一致（那时也是当前值）。
+- **嵌套**：子进程继承环境，所有深度都吃同一默认值；父 spawn 的显式参数只影响那个孩子，不会成为它再派孙子的默认。
+- 纯函数 `resolveSpawnSelection()`（`model.ts`）统一做优先级、trim、大小写规范化、错误文案/`detail`；`resolveModel()` 保持纯匹配器不动；`THINKING_LEVELS` 同时供 schema 与 env 校验使用。
 
 ### 显示面统一规则（2026-10-19 重写：单一非阻塞 spawn）
 

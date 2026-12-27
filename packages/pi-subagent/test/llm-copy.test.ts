@@ -25,8 +25,8 @@ import { describe, it } from "node:test";
 import { QUEUE_COPY, TOOL_COPY } from "../copy.js";
 
 /** Total characters of description + snippet + guidelines + parameter
- *  descriptions, plus the queue's L3 lines. Measured, not aspirational: 2,433
- *  with the quota queue (2,180 of tool copy + 253 of queue facts — the four
+ *  descriptions, plus the queue's L3 lines. Measured, not aspirational: 2,428
+ *  with the quota queue (2,175 of tool copy + 253 of queue facts — the four
  *  facts are on the model's bill too, once per queued call instead of once
  *  per request). */
 const CHAR_BUDGET = 2_460;

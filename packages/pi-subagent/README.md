@@ -23,7 +23,7 @@ Pi has no built‑in sub‑agents. So heavy, parallel, or context‑heavy work c
 - **Stay in control** — `agent_send` redirects a running agent (or wakes an idle one); `agent_stop` kills it. A child's message up the tree is delivered best-effort (no ack).
 - **Persistent on demand** — spawn with `persistent: true` and the child stays resident after completion: idle at zero tokens, ready to be woken by a later `agent_send` for follow‑ups in the same context — or killed by `agent_stop`.
 - **Pi‑native** — rendering, sessions, and attach all reuse pi's own mechanisms; the cards look like built‑in tools because they are.
-- **Inherit or override** — a child inherits your model and thinking level by default; override it per child. A cheap model for recon, a strong one for the build.
+- **Default or override** — set a sub‑agent default with `PI_SUBAGENT_MODEL` / `PI_SUBAGENT_THINKING`, otherwise a child inherits your model and thinking level; explicit `model` / `thinking` params override per child. A cheap model for recon, a strong one for the build.
 - **No hidden limits** — no token ceiling, no deadline, no agent cap by default (set `PI_SUBAGENT_MAX_AGENTS` to bound how many sub‑agents may run at once; extra spawns queue and wait). An optional `timeoutMs` adds a guardrail when you want one.
 - **Reviewable** — every session persists and is never deleted; attach any result with `pi --session <path>`.
 - **Nestable, bounded** — a child is a full pi instance, but it does not delegate further unless you raise `PI_SUBAGENT_MAX_DEPTH`. One level of delegation is the default; deeper trees are a deliberate choice.
@@ -95,9 +95,13 @@ Pi calls `agent_send` to inject a redirecting message into the running agent (de
 | Variable | Default | Meaning |
 |---|---|---|
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | Where sub‑agent session files live; set to relocate. `<agentDir>` follows pi's agent dir (`~/.pi/agent`, or pi's own `PI_CODING_AGENT_DIR`). |
+| `PI_SUBAGENT_MODEL` | unset (inherit parent) | Default model for sub‑agents, same forms as the `model` param (`provider/id` or fuzzy name); read once at process start. Unset/blank inherits the parent's model. An unavailable value fails the spawn — no silent fallback. |
+| `PI_SUBAGENT_THINKING` | unset (inherit parent) | Default thinking level for sub‑agents (`off`…`max`, trimmed and case‑insensitive); read once at process start. Unset/blank inherits the parent's current level. An invalid value fails the spawn. |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | How deep delegation may go. `1` means the root delegates and its children execute; set `2` or more to let a sub‑agent spawn its own. A session at the cap has no `agent_spawn` tool at all. |
 | `PI_SUBAGENT_USAGE` | on | Master switch for usage accounting, read once when the process starts. Set it to `off` (case‑insensitive) to turn the whole chain off: a child's spend is no longer written into this session, and the footer goes back to the parent's own numbers. |
 | `PI_SUBAGENT_MAX_AGENTS` | unset (no cap) | Cap on how many sub‑agents of this session may be alive (running) at once, read once at process start. A positive integer makes further spawns — and `agent_send` wakes — wait in a queue instead of starting immediately; unset/`0`/anything unusable means no cap. Waiting agents are shown in the widget as `queued (N ahead)` and are still addressable: `agent_stop` cancels a *queued spawn* (never started, so it is simply dropped), while for a *queued wake* it only drops the waiting message and the agent stays idle. A queued spawn starts by itself when a slot frees. The count is per session (this process), never machine‑wide, and a waiting spawn holds no child process. |
+
+`PI_SUBAGENT_MODEL` and `PI_SUBAGENT_THINKING` are decided per knob and independently: explicit `agent_spawn` param > env default > parent's current value. An explicit param skips the env value for that knob only — a bad env value never breaks a knob you overrode, but still fails one you omitted. The defaults apply at every depth (children inherit the environment) and to `resume` too; an explicit param on a parent spawn affects only that child.
 
 The parent also injects `PI_SUBAGENT_AGENT_ID` and `PI_SUBAGENT_DEPTH` into every child — that is how a child knows its id and where it sits. They are not settings; setting them yourself only confuses a session about its own position.
 
@@ -111,8 +115,8 @@ The directory lives **outside** pi's standard session tree so `pi -r` (resume) s
 |---|---|---|---|
 | `prompt` | string | **required** | Self‑contained task description for the sub‑agent. |
 | `label` | string | required | Short label shown on the tool card, notification card, widget row, and session name. |
-| `model` | string | inherited | Override the sub‑agent's model. Specified but not registered → **error, no silent fallback**. |
-| `thinking` | `"off"`…`"max"` | inherited | Override thinking level; omit to run at your current session's level. |
+| `model` | string | env default, else inherited | Override the sub‑agent's model. Omit to use `PI_SUBAGENT_MODEL` if set, else your current model. Specified but not registered → **error, no silent fallback**. |
+| `thinking` | `"off"`…`"max"` | env default, else inherited | Override thinking level. Omit to use `PI_SUBAGENT_THINKING` if set, else your current session's level. |
 | `tools` | string[] | all | Whitelist of tool names visible to the sub‑agent — anything else is invisible. |
 | `resume` | string | none | Session file to continue instead of starting fresh — the path a previous completion notification reported. The agent picks up that history, runs `prompt` on top of it, and **keeps the id it had**; the result always reports the handle it got (`Resumed as @x` — x is the old id, or a new one if that name is taken now). |
 | `timeoutMs` | number | none | Optional deadline (ms). On firing, the extension stops the child, waits for it to settle, and shuts down gracefully. |
@@ -143,9 +147,9 @@ The LLM is guided by `promptSnippet` + `promptGuidelines` (system‑prompt injec
 Spawn a sub‑agent with claude-sonnet to analyze the database design
 ```
 
-No model specified → inherits your current session's model. Same for `thinking` — omit it and the sub-agent runs at your current level; pass `"off"`…`"max"` to override.
+No model specified → `PI_SUBAGENT_MODEL` if set, otherwise inherits your current session's model. Same for `thinking`: omit it and the sub-agent runs at `PI_SUBAGENT_THINKING` if set, otherwise at your current level; pass `"off"`…`"max"` to override.
 
-Model **specified but not found** in the registry → error, no silent fallback.
+Model **specified but not found** in the registry (or an unavailable `PI_SUBAGENT_MODEL`) → error, no silent fallback. An invalid `PI_SUBAGENT_THINKING` also fails the spawn.
 
 ### Restrict tools
 

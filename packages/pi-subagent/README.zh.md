@@ -23,7 +23,7 @@ Pi 没有内置 sub-agent。于是重活、并行的活、吃上下文的活，�
 - **排队可见** — 设了上限时，排队中的代理在 widget 里显示为 `⧗ label (queued)`，下面一行 `queued (N ahead)`：队列满了是看得见的，不会看起来像卡住；标题里也计入（`1 running · 3 queued`）。
 - **按需常驻** — `agent_spawn(persistent: true)` 后，子 agent 完成后进程驻留 idle（零 token）；之后随时 `agent_send` 唤醒、在同一上下文继续追问，或 `agent_stop` 结束。
 - **Pi 原生** — 渲染、会话、attach 全复用 pi 自己的机制；卡片看起来像内置工具——因为它们就是。
-- **继承或覆盖** — 子 agent 默认继承你的模型与推理强度，也可逐个覆盖。便宜模型做侦察，强模型做实现。
+- **默认或覆盖** — 用 `PI_SUBAGENT_MODEL` / `PI_SUBAGENT_THINKING` 设子 agent 默认值；没设则继承你的模型与推理强度，显式 `model` / `thinking` 参数可逐个覆盖。便宜模型做侦察，强模型做实现。
 - **无隐藏限制** — 默认无 token 上限、无超时、无子代理数量上限（可用 `PI_SUBAGENT_MAX_AGENTS` 限制同时活着的子代理数，超出的排队等待）。需要时用可选 `timeoutMs` 加一道护栏。
 - **可复盘** — 每个会话持久化、永不删除；任何结果都能 `pi --session <path>` 回看。
 - **可嵌套、有上限** — 子 agent 是完整 pi 实例，但默认不再往下派；要开更深用 `PI_SUBAGENT_MAX_DEPTH`。默认就一层：根派活，子执行；更深的树是刻意的选择。
@@ -95,9 +95,13 @@ Pi 调用 `agent_send` 向运行中的 agent 注入重定向消息（当前 turn
 | 变量 | 默认值 | 含义 |
 |---|---|---|
 | `PI_SUBAGENT_SESSION_DIR` | `<agentDir>/subagent-sessions/` | 子 agent 会话存放目录；设置可迁移位置。`<agentDir>` 为 pi 的 agent 目录（默认 `~/.pi/agent`，遵循 pi 的 `PI_CODING_AGENT_DIR`）。 |
+| `PI_SUBAGENT_MODEL` | 未设（继承父会话） | 子 agent 默认模型，写法同 `model` 参数（`provider/id` 或模糊名称）；进程启动时读一次。未设 / 全空白则继承父会话的模型。值不可用会让 spawn 失败，不静默降级。 |
+| `PI_SUBAGENT_THINKING` | 未设（继承父会话） | 子 agent 默认推理强度（`off`…`max`，去首尾空白、不分大小写）；进程启动时读一次。未设 / 全空白则继承父会话当前级别。非法值会让 spawn 失败。 |
 | `PI_SUBAGENT_MAX_DEPTH` | `1` | 委派最多能到几层。`1` = 根派活、子执行；设 `2` 或更大才允许子 agent 再派。到了上限的会话根本没有 `agent_spawn` 工具。 |
 | `PI_SUBAGENT_USAGE` | 开启 | 记账总开关，进程启动时读一次。设 `off`（不分大小写）则整条链路关闭：子代理的花费不再记进本会话，footer 只剩父会话自己的账。 |
 | `PI_SUBAGENT_MAX_AGENTS` | 未设（不限） | 本会话里同时**活着**（running）的子代理数量上限，进程启动时读一次。正整数生效：超出的 `agent_spawn` 与 `agent_send` 唤醒都在队列里排队，不立即启动；未设 / `0` / 非法值 = 不限。排队中的代理在 widget 里显示为 `queued (N ahead)`，并且仍然可寻址：对**排队的 spawn** 调 `agent_stop` 就是取消它（从未启动，直接掸掉）；对**排队的唤醒**只丢那条等着的消息，代理保持 idle。排到队首时会自己开始。计数只在本会话进程内，不跨机器、不跨实例；排队的 spawn 不占任何子进程。 |
+
+`PI_SUBAGENT_MODEL` 与 `PI_SUBAGENT_THINKING` 按维度独立判定，优先级：显式 `agent_spawn` 参数 > 环境默认值 > 父会话当前值。显式参数只跳过对应维度的环境变量——这一维配错不会影响你覆盖的那维，但仍会让没覆盖的那维失败。默认值对所有深度生效（子进程继承环境），对 `resume` 也生效；父进程某次 spawn 的显式参数只影响那一个孩子。
 
 父进程还会给每个子进程注入 `PI_SUBAGENT_AGENT_ID` 和 `PI_SUBAGENT_DEPTH` —— 子进程靠它们知道自己的 id 和所处位置。这两个不是设置项；自己设只会让会话对自己的位置产生错误认知。
 
@@ -111,8 +115,8 @@ Pi 调用 `agent_send` 向运行中的 agent 注入重定向消息（当前 turn
 |---|---|---|---|
 | `prompt` | string | **必填** | 子 agent 的自包含任务描述。 |
 | `label` | string | 必填 | 短标识，显示在工具卡、通知卡、widget 行和会话名上。 |
-| `model` | string | 继承 | 覆盖子 agent 的模型。指定但注册表中找不到 → **报错，不静默降级**。 |
-| `thinking` | `"off"`…`"max"` | 继承 | 覆盖推理强度；省略则用当前会话的级别。 |
+| `model` | string | 环境默认值，否则继承 | 覆盖子 agent 的模型。省略则用 `PI_SUBAGENT_MODEL`（若设），否则用当前模型。指定但注册表中找不到 → **报错，不静默降级**。 |
+| `thinking` | `"off"`…`"max"` | 环境默认值，否则继承 | 覆盖推理强度。省略则用 `PI_SUBAGENT_THINKING`（若设），否则用当前会话的级别。 |
 | `tools` | string[] | 全部 | 子 agent 可见的工具白名单——白名单之外全部不可见。 |
 | `resume` | string | 无 | 要继续的会话文件（通知卡里报过的路径），在该段历史上执行本次 `prompt`，不另起新会话；**沿用该会话原来的 id**，工具结果总是报出实际句柄 `Resumed as @x`（x 就是原 id；若那个名字已被占用，x 是新名字）。 |
 | `timeoutMs` | number | 无 | 可选截止时间（毫秒）。触发时扩展停止子进程、等其 settled 后优雅退出。 |
@@ -143,9 +147,9 @@ LLM 通过 `promptSnippet` + `promptGuidelines`（系统提示注入）获得使
 用 claude-sonnet 起一个子 agent 分析数据库设计
 ```
 
-不指定模型 → 继承当前会话模型。`thinking` 同理：省略时继承当前推理强度，传 `"off"`…`"max"` 可覆盖。
+不指定模型 → 若设了 `PI_SUBAGENT_MODEL` 用它，否则继承当前会话模型。`thinking` 同理：省略时若设了 `PI_SUBAGENT_THINKING` 用它，否则继承当前推理强度；传 `"off"`…`"max"` 可覆盖。
 
-模型**指定但注册表中找不到** → 报错，不静默降级。
+模型**指定但注册表中找不到**（或 `PI_SUBAGENT_MODEL` 不可用）→ 报错，不静默降级。`PI_SUBAGENT_THINKING` 非法同样会让 spawn 失败。
 
 ### 限制工具
 
