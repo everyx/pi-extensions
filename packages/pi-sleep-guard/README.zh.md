@@ -2,26 +2,29 @@
 
 [English](README.md) | [中文](README.zh.md)
 
-**LLM 干活时机器不睡，所有 turn 结束即恢复——主 agent 和子代理全覆盖。**
+**LLM 干活时机器不睡：默认所有 turn 结束即恢复；开启复用器会话常亮后，整个交互 TUI 会话期间保持不休眠。**
 
 ```
 你： 跑一遍全量测试，再让子 agent 深度调研这个问题
   → 主 agent 运行中，系统休眠被阻断
   → 子 agent（独立 pi 进程）各自运行时，各自持锁
-  → 所有 turn 结束的瞬间，休眠策略恢复原样
+  → 默认所有 turn 结束的瞬间，休眠策略恢复原样
+  → 可选：tmux/screen/Zellij 里的 TUI 会话从 session_start 一直持锁到 session_shutdown
 ```
 
 ## 为什么需要它？
 
 长任务动辄几十分钟：全量测试、大规模重构、多代理并行调研。人走开了，
-系统按空闲策略睡掉，SSH 断连、任务中断、进度作废。pi-sleep-guard 让
-"agent 还在干活"和"机器保持清醒"严格同步——不多锁一秒，不少锁一秒。
+系统按空闲策略睡掉，SSH 断连、任务中断、进度作废。pi-sleep-guard 默认让
+"agent 还在干活"和"机器保持清醒"严格同步——不多锁一秒，不少锁一秒；如果
+你在复用器里开着交互式 pi 会话、希望空闲时也等 SSH 回来 attach，可以显式
+开启下面的"复用器会话常亮"。
 
 ## 工作原理
 
 全局安装后，**每个 pi 进程都自带一份守卫**——你的主会话、每个
-`pi --mode rpc` 子代理进程都是。各进程只在本进程 agent 运行期间持有
-平台原生的休眠抑制器：
+`pi --mode rpc` 子代理进程都是。默认情况下，各进程只在本进程 agent 运行
+期间持有平台原生的休眠抑制器（可选复用器会话常亮见下）：
 
 | 平台 | 抑制器 |
 | --- | --- |
@@ -35,11 +38,13 @@ OS 对休眠抑制器是"任一持有即阻止"语义：主 agent 和子代理�
 
 ## 承诺分级
 
-- **保证 — 主 agent**：从 `agent_start` 到 `agent_settled` 全程持锁
+- **保证 — 主 agent（默认）**：从 `agent_start` 到 `agent_settled` 全程持锁
   （含工具执行间隙、自动重试、排队续跑）。
 - **保证 — pi RPC 形态的子代理**（含
   [@everyx/pi-subagent](https://github.com/everyx/pi-extensions) 的前台 /
-  后台 / persistent 全形态）：每个子进程自己精确持锁。
+  后台 / persistent 全形态）：默认每个子进程自己精确持锁。
+- **可选 — 复用器会话常亮**：识别到复用器的交互式 TUI 会话可从
+  `session_start` 持锁到 `session_shutdown`，包括空闲时段（见下节）。
 - **不承诺 — 其他后台实现**：以 `pi --mode rpc` 运行的免费获得覆盖；
   其余形态只有主 agent 级保护。
 
@@ -54,3 +59,36 @@ OS 对休眠抑制器是"任一持有即阻止"语义：主 agent 和子代理�
 
 - `PI_SLEEP_GUARD_DISPLAY=1` — 连屏幕熄灭一起挡（默认只挡系统睡眠，
   屏幕照常熄灭，你可以正常锁屏走人）。
+- `PI_SLEEP_GUARD_MUX_HOLD=1` — 可选复用器会话常亮，对交互式 TUI 会话生效
+  （默认关闭）。
+
+## 复用器会话常亮（可选）
+
+适用场景：桌面机在 tmux/screen/Zellij 里跑着 pi 的交互 TUI，中途空闲，
+你稍后从 SSH 回来 attach 同一个会话。默认守卫会在当前 turn 结束时释放锁，
+机器可能在空档睡掉；设置 `PI_SLEEP_GUARD_MUX_HOLD=1` 后，整个交互会话期间
+都持有抑制器。
+
+必须同时满足：
+
+- `PI_SLEEP_GUARD_MUX_HOLD` 精确等于 `1`。扩展加载时读取一次；`/reload` 会
+  重新创建实例并重新读取。
+- 识别到以下任一复用器标记变量在 trim 后非空：`TMUX`、`STY`、
+  `ZELLIJ_SESSION_NAME`、`ZELLIJ`（在 Zellij 会话内 `ZELLIJ=0` 也算）。
+  不在复用器里时该变量被静默忽略。
+- 当前 pi 会话是交互式 TUI（`mode === "tui"`）。RPC / print / JSON 模式
+  （包括 `pi --mode rpc` 子代理进程）仍保持默认的仅 agent 持锁。
+
+生命周期：`session_start` 获取 `session` 原因，`session_shutdown` 释放；
+`agent_settled` 只释放 `agent` 原因，所以空闲期间 `session` 原因继续让
+holder 存活；`session_shutdown` 会显式两个原因都释放。不设置该变量时行为
+与以前完全一致。
+
+诚实的边界：
+
+- 忘记或遗弃的复用器会话会把机器钉在清醒状态，直到 pi 退出或被 kill。
+  holder 子进程仍监视 pi 的 pid，pi 死亡会自行退出。
+- 用户主动睡眠（合盖、电源键、睡眠菜单）在任何平台仍优先。
+- 它不维持 SSH 连接、网络或远程服务存活，只阻止本地系统睡眠。
+- Linux 上 holder 使用 `systemd-inhibit --what=sleep:idle`；与既有 holder
+  一样，`sleep:idle` 也可能挡住屏幕熄灭。

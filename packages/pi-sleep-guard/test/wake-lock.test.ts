@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
 import { buildHolder, type Spawner, WakeLock } from "../wake-lock.js";
 
@@ -45,19 +46,22 @@ describe("buildHolder", () => {
 });
 
 /** Minimal fake child standing in for the holder process. */
-function fakeChild() {
-	return {
-		killed: false,
-		on() {},
-		kill() {
-			this.killed = true;
-		},
-	};
+class FakeChild extends EventEmitter {
+	killed = false;
+
+	kill(): boolean {
+		this.killed = true;
+		return true;
+	}
+}
+
+function fakeChild(): FakeChild {
+	return new FakeChild();
 }
 
 describe("WakeLock", () => {
 	function harness() {
-		const children: Array<ReturnType<typeof fakeChild>> = [];
+		const children: FakeChild[] = [];
 		const warnings: unknown[] = [];
 		const spawner: Spawner = () => {
 			const c = fakeChild();
@@ -104,5 +108,143 @@ describe("WakeLock", () => {
 		bsd.acquire();
 		assert.equal(children.length, 0);
 		assert.deepEqual(warnings, [{ reason: "no-backend", platform: "freebsd" }]);
+	});
+
+	it("agent + session overlap shares one holder; releasing agent leaves session holding", () => {
+		const { lock, children } = harness();
+		lock.acquire("agent");
+		lock.acquire("session");
+		assert.equal(children.length, 1);
+		lock.release("agent");
+		assert.equal(lock.active, true);
+		assert.equal(children[0].killed, false);
+		lock.release("session");
+		assert.equal(children[0].killed, true);
+		assert.equal(lock.active, false);
+	});
+
+	it("reverse order: releasing session leaves agent holding", () => {
+		const { lock, children } = harness();
+		lock.acquire("session");
+		lock.acquire("agent");
+		assert.equal(children.length, 1);
+		lock.release("session");
+		assert.equal(lock.active, true);
+		assert.equal(children[0].killed, false);
+		lock.release("agent");
+		assert.equal(children[0].killed, true);
+		assert.equal(lock.active, false);
+	});
+
+	it("duplicate acquires for the same reason stay collapsed", () => {
+		const { lock, children } = harness();
+		lock.acquire("session");
+		lock.acquire("session");
+		lock.acquire("agent");
+		lock.acquire("agent");
+		assert.equal(children.length, 1);
+		lock.release("session");
+		assert.equal(lock.active, true);
+		lock.release("session");
+		assert.equal(lock.active, true, "duplicate acquire did not add a second session hold");
+		lock.release("agent");
+		assert.equal(lock.active, false);
+		assert.equal(children[0].killed, true);
+	});
+
+	it("session_shutdown-style release of both reasons drops the holder", () => {
+		const { lock, children } = harness();
+		lock.acquire("session");
+		lock.acquire("agent");
+		lock.release("session");
+		assert.equal(lock.active, true);
+		lock.release("agent");
+		assert.equal(lock.active, false);
+		assert.equal(children[0].killed, true);
+	});
+
+	it("sync spawn throw leaves no child; later acquire with same reason retries", () => {
+		const children: FakeChild[] = [];
+		const warnings: unknown[] = [];
+		let attempts = 0;
+		const lock = new WakeLock("linux", {
+			spawn: () => {
+				attempts++;
+				if (attempts === 1) throw new Error("boom");
+				const c = fakeChild();
+				children.push(c);
+				return c as never;
+			},
+			warn: (f) => warnings.push(f),
+		});
+		lock.acquire("agent");
+		assert.equal(lock.active, false);
+		assert.equal(attempts, 1);
+		assert.deepEqual(warnings, [{ reason: "spawn-failed", detail: "boom" }]);
+		lock.acquire("agent");
+		assert.equal(attempts, 2);
+		assert.equal(lock.active, true);
+		assert.equal(warnings.length, 1);
+	});
+
+	it("sync spawn throw leaves reasons intact; a later other-reason acquire retries", () => {
+		const children: FakeChild[] = [];
+		const warnings: unknown[] = [];
+		let attempts = 0;
+		const lock = new WakeLock("linux", {
+			spawn: () => {
+				attempts++;
+				if (attempts === 1) throw new Error("boom");
+				const c = fakeChild();
+				children.push(c);
+				return c as never;
+			},
+			warn: (f) => warnings.push(f),
+		});
+		lock.acquire("agent");
+		lock.acquire("session");
+		assert.equal(attempts, 2);
+		assert.equal(lock.active, true);
+		assert.equal(warnings.length, 1);
+		lock.release("session");
+		assert.equal(lock.active, true, "failed agent reason remained recorded");
+		lock.release("agent");
+		assert.equal(lock.active, false);
+		assert.equal(children[0].killed, true);
+	});
+
+	it("async child error clears the child; later acquire spawns a replacement", () => {
+		const { lock, children, warnings } = harness();
+		lock.acquire("agent");
+		assert.equal(children.length, 1);
+		children[0].emit("error", new Error("ENOENT"));
+		assert.equal(lock.active, false);
+		assert.equal(warnings.length, 1);
+		lock.acquire("agent");
+		assert.equal(children.length, 2);
+		assert.equal(lock.active, true);
+		assert.equal(warnings.length, 1);
+	});
+
+	it("late error from an old child does not clear a newer holder", () => {
+		const { lock, children, warnings } = harness();
+		lock.acquire("agent");
+		const old = children[0];
+		lock.release("agent");
+		assert.equal(old.killed, true);
+		lock.acquire("agent");
+		assert.equal(children.length, 2);
+		old.emit("error", new Error("late"));
+		assert.equal(lock.active, true);
+		assert.equal(warnings.length, 0);
+	});
+
+	it("releasing reasons when there is no child is safe", () => {
+		const { lock, children, warnings } = harness();
+		lock.release("agent");
+		lock.release("session");
+		assert.equal(children.length, 0);
+		assert.equal(lock.active, false);
+		assert.deepEqual(warnings, []);
 	});
 });
