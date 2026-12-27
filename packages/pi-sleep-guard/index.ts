@@ -3,35 +3,96 @@
  *
  * Installed globally, one instance lives in every pi process (the main
  * interactive/RPC/print process and every `pi --mode rpc` sub-agent child).
- * Each instance holds its own platform sleep inhibitor exactly while its
+ * By default, each instance holds its own platform sleep inhibitor while its
  * own agent is running; the OS ORs the holders, so the machine stays awake
  * until every agent — main or sub-agent, foreground or background — has
  * settled. No cross-process contract needed.
  *
  * Semantics:
- *   agent_start   → acquire (covers tool execution between turns too)
- *   agent_settled → release  (fires only when no retry/compaction/queued
- *                            continuation remains — the exact "all turns done")
- *   session_shutdown → release (belt & suspenders)
+ *   session_start → (opt-in multiplexer hold) acquire "session" for TUI
+ *   agent_start   → capture UI, acquire "agent" (covers tool execution
+ *                   between turns too)
+ *   agent_settled → release "agent" only (fires only when no
+ *                   retry/compaction/queued continuation remains)
+ *   session_shutdown → release "session" then "agent" (explicit belt &
+ *                   suspenders; no releaseAll API)
  *
  * Honest boundaries (documented in README):
  *   - User-initiated sleep (lid close, power button, sleep menu) overrides
  *     any inhibitor on all three platforms — by OS design.
  *   - Platforms/backends with no inhibitor binary degrade to a one-time
  *     warning + no-op (能力缺失不静默), never blocking the agent itself.
+ *   - Opt-in multiplexer session hold keeps the machine awake while a pi
+ *     TUI session is idle, even if that session is forgotten.
  *
- * Config: PI_SLEEP_GUARD_DISPLAY=1 additionally blocks display off
- * (default: system sleep only, screen may blank normally).
+ * Config:
+ *   PI_SLEEP_GUARD_DISPLAY=1 additionally blocks display off (default:
+ *   system sleep only, screen may blank normally).
+ *   PI_SLEEP_GUARD_MUX_HOLD=1 opts an interactive TUI session inside a
+ *   recognized multiplexer (TMUX/STY/ZELLIJ_SESSION_NAME/ZELLIJ) into
+ *   holding the lock from session_start to session_shutdown.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { WakeLock } from "./wake-lock.js";
+import { type HoldReason, WakeLock } from "./wake-lock.js";
+
+/** Exact `"1"` enables multiplexer session hold (same convention as display). */
+export const SESSION_HOLD_ENV = "PI_SLEEP_GUARD_MUX_HOLD";
+
+const MULTIPLEXER_ENV_MARKERS = ["TMUX", "STY", "ZELLIJ_SESSION_NAME", "ZELLIJ"] as const;
+
+/** Minimal UI surface the once-only failure warning needs. */
+export interface NotifyUI {
+	notify(message: string, type?: "info" | "warning" | "error"): void;
+}
+
+/** Minimal lock surface the lifecycle binder drives. */
+export interface SleepGuardLock {
+	acquire(reason?: HoldReason): void;
+	release(reason?: HoldReason): void;
+}
+
+export interface BindSleepGuardOptions {
+	sessionHold: boolean;
+	setUi?: (ui: NotifyUI) => void;
+}
+
+/** True when any recognized terminal-multiplexer marker has a non-blank value. */
+export function inMultiplexer(env: NodeJS.ProcessEnv = process.env): boolean {
+	return MULTIPLEXER_ENV_MARKERS.some((name) => (env[name] ?? "").trim().length > 0);
+}
+
+/** Opt-in multiplexer session hold: exact `"1"` while inside a multiplexer. */
+export function shouldHoldSession(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env[SESSION_HOLD_ENV] === "1" && inMultiplexer(env);
+}
+
+/** Wire pi lifecycle events to the sleep lock. Testable without real UI/spawns. */
+export function bindSleepGuard(
+	pi: Pick<ExtensionAPI, "on">,
+	lock: SleepGuardLock,
+	{ sessionHold, setUi }: BindSleepGuardOptions,
+): void {
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.hasUI) setUi?.(ctx.ui);
+		if (sessionHold && ctx.mode === "tui") lock.acquire("session");
+	});
+	pi.on("agent_start", async (_event, ctx) => {
+		if (ctx.hasUI) setUi?.(ctx.ui);
+		lock.acquire("agent");
+	});
+	pi.on("agent_settled", async () => lock.release("agent"));
+	pi.on("session_shutdown", async () => {
+		lock.release("session");
+		lock.release("agent");
+	});
+}
 
 export default function (pi: ExtensionAPI) {
 	// Captured from the first event that carries a UI context, so the
 	// lock's once-only failure notice reaches the user's channel (TUI/RPC)
 	// instead of raw stderr — one channel, one warning, per process.
-	let ui: { notify(message: string, type?: "info" | "warning" | "error"): void } | null = null;
+	let ui: NotifyUI | null = null;
 	const lock = new WakeLock(process.platform, {
 		display: process.env.PI_SLEEP_GUARD_DISPLAY === "1",
 		warn: (failure) => {
@@ -43,11 +104,12 @@ export default function (pi: ExtensionAPI) {
 			else console.error(`pi-sleep-guard: ${detail}; continuing without it`);
 		},
 	});
-
-	pi.on("agent_start", async (_event, ctx) => {
-		if (ctx.hasUI) ui = ctx.ui;
-		lock.acquire();
+	// Read once per extension load; `/reload` constructs a fresh instance.
+	const sessionHold = shouldHoldSession(process.env);
+	bindSleepGuard(pi, lock, {
+		sessionHold,
+		setUi: (next) => {
+			ui = next;
+		},
 	});
-	pi.on("agent_settled", async () => lock.release());
-	pi.on("session_shutdown", async () => lock.release());
 }

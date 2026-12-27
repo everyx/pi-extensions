@@ -10,7 +10,9 @@
  * System-wide effect needs no cross-process coordination: sleep inhibitors
  * are OR-semantics at the OS level — any single holder keeps the machine
  * awake. Each pi process (main or `pi --mode rpc` sub-agent child) holds
- * its own lock exactly while its own agent runs.
+ * its own lock while any acquisition reason remains: by default only while
+ * its own agent runs ("agent"), optionally for an interactive multiplexer
+ * session ("session").
  *
  * Platform holders (all zero-dependency, no native addons):
  *   darwin  caffeine(1): `caffeinate -i [-d] -w <our pid>` — kernel waits on us
@@ -99,13 +101,18 @@ export interface WakeLockOptions {
 	warn?: (failure: LockFailure) => void;
 }
 
+/** Why this process is holding (or asked to hold) its sleep inhibitor. */
+export type HoldReason = "agent" | "session";
+
 /**
- * Idempotent lock around one holder child process. Multiple overlapping
- * acquires (e.g. agent retries/compaction) are collapsed — one release
- * drops the holder. This prevents a leaked inhibitor when agent_start
- * fires twice before agent_settled.
+ * Idempotent lock around one holder child process, keyed by independent
+ * reasons ("agent", "session"). Overlapping acquires for the same reason
+ * are collapsed (e.g. agent retries/compaction); the holder is dropped only
+ * when the last reason is released. This prevents both a leaked inhibitor
+ * (agent_start firing twice) and an agent_settled dropping a session hold.
  */
 export class WakeLock {
+	#reasons = new Set<HoldReason>();
 	#child: ChildProcess | null = null;
 	#warned = false;
 	readonly #platform: NodeJS.Platform;
@@ -130,7 +137,8 @@ export class WakeLock {
 		return this.#child !== null;
 	}
 
-	acquire(): void {
+	acquire(reason: HoldReason = "agent"): void {
+		this.#reasons.add(reason);
 		if (this.#child) return;
 		const plan = buildHolder(this.#platform, { display: this.#display, watcherPid: process.pid });
 		if (!plan) {
@@ -154,8 +162,9 @@ export class WakeLock {
 		}
 	}
 
-	release(): void {
-		if (this.#child) {
+	release(reason: HoldReason = "agent"): void {
+		this.#reasons.delete(reason);
+		if (this.#reasons.size === 0 && this.#child) {
 			this.#child.kill();
 			this.#child = null;
 		}
