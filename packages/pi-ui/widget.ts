@@ -14,7 +14,7 @@ import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent"
 import { styleRow as cardStyleRow, type StyledRow } from "./card.js";
 import { formatDuration, SPINNER_TICK_MS, Spinner } from "./spinner.js";
 import { type TickerHandle, ticker } from "./ticker.js";
-import { structRow } from "./width.js";
+import { fitMetaRow, normalizeMeta, structRow } from "./width.js";
 
 const WIDGET_KEY = "pi-ui-status";
 // 3 columns: ` ⠋ ` — content aligns with the @name title start (1 + glyph 1 + space).
@@ -84,6 +84,9 @@ export interface WidgetItem {
 	status: WidgetStatus;
 	/** Latest activity rows (structured, not pre-formatted). */
 	rows?: WidgetRow[];
+	/** Muted identity meta segments, joined with `·` inside the title-line
+	 *  parenthesized group before the live state (card Header.meta vocabulary). */
+	meta?: string[];
 	/** Nesting depth (0 = top level): 2 spaces of indent per level. Nested
 	 *  entries come from tree telemetry (a sub-agent's own spawns) — same
 	 *  row format, deeper indent. */
@@ -101,40 +104,49 @@ interface WidgetRender {
  *  width-safety exit — so no emitted line can exceed the terminal. */
 export function renderWidgetItemLine(item: WidgetItem, theme: Theme, spinner: Spinner, width = 80): string[] {
 	let status: string;
-	let meta: string;
+	let statusText: string;
 	if (item.status === "running") {
 		status = theme.fg("accent", spinner.current());
-		meta = `(${formatDuration(Date.now() - item.startedAt)})`;
+		statusText = formatDuration(Date.now() - item.startedAt);
 	} else if (item.status === "failed") {
 		status = theme.fg("error", "\u2717");
-		meta = "(failed)";
+		statusText = "failed";
 	} else if (item.status === "stopped") {
 		status = theme.fg("warning", "\u25a0");
-		meta = "(stopped)";
+		statusText = "stopped";
 	} else if (item.status === "idle") {
-		// Resident persistent agent: double-vertical-bar pause marker, no meta —
-		// the icon carries the state (zero-token wait). Unframed, so it reads
+		// Resident persistent agent: double-vertical-bar pause marker. There is
+		// no live-state word — the icon carries the state (zero-token wait);
+		// identity meta can still ride the muted group. Unframed, so it reads
 		// uniformly with the other status glyphs (⠋✓✗■).
 		status = theme.fg("muted", "\u2016");
-		meta = "";
+		statusText = "";
 	} else if (item.status === "queued") {
 		// Waiting for a quota slot: not working, so no spinner and no elapsed
 		// time — an hourglass and the word itself. The queue position rides in
 		// the activity row (item.rows), because it is the part that moves.
 		status = theme.fg("muted", "\u29d7");
-		meta = "(queued)";
+		statusText = "queued";
 	} else {
 		status = theme.fg("success", "\u2713");
-		meta = "(done)";
+		statusText = "done";
 	}
 
-	// Title row: `<indent> ⠋ <title> (<meta>)` — prefix fixes the alignment
-	// (same 3 columns as EXCERPT_INDENT at depth 0), meta stays visible on the
-	// right, and structRow caps the title to exactly what fits.
+	const prefix = `${"  ".repeat(item.indent ?? 0)} ${status} `;
+	const fitted = fitMetaRow({
+		prefix,
+		meta: item.meta,
+		status: statusText || undefined,
+		width,
+	});
+	// Title row: `<indent> ⠋ <title> (<meta> · <state>)` — prefix fixes the
+	// alignment (same 3 columns as EXCERPT_INDENT at depth 0), the suffix is
+	// budgeted in width.ts, and structRow flattens/caps the title to exactly
+	// what fits.
 	const line = structRow({
-		prefix: `${"  ".repeat(item.indent ?? 0)} ${status} `,
+		prefix,
 		content: item.title,
-		suffix: meta ? theme.fg("muted", ` ${meta}`) : "",
+		suffix: fitted.suffix ? theme.fg("muted", fitted.suffix) : "",
 		width,
 		styleContent: (capped) => theme.fg("bashMode", capped),
 	});
@@ -217,7 +229,8 @@ export class StatusWidget {
 			this.add(item);
 			return;
 		}
-		row.item = { ...row.item, status: item.status, rows: item.rows ?? row.item.rows };
+		const meta = normalizeMeta(item.meta) ?? row.item.meta;
+		row.item = { ...row.item, status: item.status, rows: item.rows ?? row.item.rows, meta };
 		this.reconcile();
 		this.tui?.requestRender();
 	}

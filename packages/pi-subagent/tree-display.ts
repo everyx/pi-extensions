@@ -30,6 +30,8 @@ function applyTreeEvent(widget: AgentWidget, event: AgentTreeEvent): void {
 				indent: event.depth,
 				status: event.status,
 				parentId: event.parent,
+				model: event.model,
+				thinking: event.thinking,
 			});
 			break;
 		case "activity":
@@ -113,7 +115,10 @@ export function completionReport(
 /** The upwards channel this process owns (see createTreeTelemetry). */
 export interface TreeTelemetry {
 	report(event: AgentTreeEvent): void;
-	add(agent: { agentId: string; label: string; startedAt: number }, status: "running" | "idle"): void;
+	add(
+		agent: { agentId: string; label: string; startedAt: number; model?: string; thinking?: string },
+		status: "running" | "idle",
+	): void;
 	activity(agent: { agentId: string; getLatestActivity(): AgentActivity | undefined }): void;
 	remove(agentId: string, status: "done" | "failed" | "stopped"): void;
 }
@@ -134,6 +139,8 @@ export function createTreeTelemetry(hasParent: boolean, myAgentId: string): Tree
 			if (!hasParent) return;
 			if (tracked.get(agent.agentId) === status) return;
 			tracked.set(agent.agentId, status);
+			const model = typeof agent.model === "string" ? agent.model.trim() : "";
+			const thinking = typeof agent.thinking === "string" ? agent.thinking.trim() : "";
 			// `parent` is my own id: I am the direct parent of every child I spawn.
 			// Forwarding nodes pass the event through verbatim, so the link stays
 			// anchored at the real parent however deep the chain runs.
@@ -145,6 +152,8 @@ export function createTreeTelemetry(hasParent: boolean, myAgentId: string): Tree
 				depth: 1,
 				status,
 				parent: myAgentId,
+				...(model ? { model } : {}),
+				...(thinking ? { thinking } : {}),
 			});
 		},
 		activity(agent) {

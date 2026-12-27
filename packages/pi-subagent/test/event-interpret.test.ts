@@ -353,6 +353,72 @@ describe("tree telemetry events (TREE_STATUS_KEY)", () => {
 		);
 	});
 
+	it("parses optional model/thinking trimmed and ignores blank or non-string values", () => {
+		assert.deepEqual(
+			treeEvent({
+				op: "add",
+				id: "n5",
+				label: "t",
+				startedAt: 1,
+				depth: 1,
+				status: "running",
+				model: " anthropic/claude-sonnet-4 ",
+				thinking: " high ",
+			}),
+			[
+				{
+					type: "agent_tree",
+					event: {
+						op: "add",
+						id: "n5",
+						label: "t",
+						startedAt: 1,
+						depth: 1,
+						status: "running",
+						model: "anthropic/claude-sonnet-4",
+						thinking: "high",
+					},
+				},
+			],
+		);
+		assert.deepEqual(
+			treeEvent({
+				op: "add",
+				id: "n6",
+				label: "t",
+				startedAt: 1,
+				depth: 1,
+				status: "running",
+				model: "m",
+				thinking: "   ",
+			}),
+			[
+				{
+					type: "agent_tree",
+					event: { op: "add", id: "n6", label: "t", startedAt: 1, depth: 1, status: "running", model: "m" },
+				},
+			],
+		);
+		assert.deepEqual(
+			treeEvent({
+				op: "add",
+				id: "n7",
+				label: "t",
+				startedAt: 1,
+				depth: 1,
+				status: "running",
+				model: 42,
+				thinking: null,
+			}),
+			[
+				{
+					type: "agent_tree",
+					event: { op: "add", id: "n7", label: "t", startedAt: 1, depth: 1, status: "running" },
+				},
+			],
+		);
+	});
+
 	it("parses activity with each activity kind", () => {
 		assert.deepEqual(treeEvent({ op: "activity", id: "n1", activity: { kind: "tool", name: "bash", args: "ls" } }), [
 			{ type: "agent_tree", event: { op: "activity", id: "n1", activity: { kind: "tool", name: "bash", args: "ls" } } },

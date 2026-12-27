@@ -20,7 +20,8 @@ Pi 没有内置 sub-agent。于是重活、并行的活、吃上下文的活，�
 - **安静上下文** — 日志、搜索结果、测试输出留在子窗口里。你拿到最终结果，不是一片杂乱。
 - **真正并行** — 一次起多个 agent，各自完成时投递自己的通知。无取结果工具；不设上限就没有配额队列。需要等父进程下一步才送达的报告，先以一行 `Agent … (queued)` 挂在编辑器上方，直到卡片落地——那个 `(queued)` 说的是 pi 的消息队列，与下面的配额队列是两回事。
 - **全程可控** — `agent_send` 给运行中的 agent 发消息重定向（也能唤醒空闲的），`agent_stop` 终止。子 agent 发往父会话的消息是尽力投递（无确认）。
-- **排队可见** — 设了上限时，排队中的代理在 widget 里显示为 `⧗ label (queued)`，下面一行 `queued (N ahead)`：队列满了是看得见的，不会看起来像卡住；标题里也计入（`1 running · 3 queued`）。
+- **排队可见** — 设了上限时，排队中的代理在 widget 里显示为 `⧗ @max — label (anthropic/claude-sonnet-4 · high · queued)`，下面一行 `queued (N ahead)`：队列满了是看得见的，不会看起来像卡住；标题里也计入（`1 running · 3 queued`）。
+- **模型一眼可见** — 每行 Agents widget 都在标题行显示该 agent 解析后的模型与思考深度，例如 `⠋ @max — 检查 CI 配置 (anthropic/claude-sonnet-4 · high · 42.0s)`；驻留 idle 显示 `(anthropic/claude-sonnet-4 · high)`，缺失的值不留多余分隔符。
 - **按需常驻** — `agent_spawn(persistent: true)` 后，子 agent 完成后进程驻留 idle（零 token）；之后随时 `agent_send` 唤醒、在同一上下文继续追问，或 `agent_stop` 结束。
 - **Pi 原生** — 渲染、会话、attach 全复用 pi 自己的机制；卡片看起来像内置工具——因为它们就是。
 - **默认或覆盖** — 用 `PI_SUBAGENT_MODEL` / `PI_SUBAGENT_THINKING` 设子 agent 默认值；没设则继承你的模型与推理强度，显式 `model` / `thinking` 参数可逐个覆盖。便宜模型做侦察，强模型做实现。
@@ -168,7 +169,7 @@ LLM 通过 `promptSnippet` + `promptGuidelines`（系统提示注入）获得使
 - **唯一路径** — `agent_spawn` 立即返回 agent id；子进程 settled 时扩展投递 `subagent-notification`（JSON 内容给 LLM、渲染卡片给用户），随后优雅退出。
 - **子树未清空则不退** — 子 agent 自己回合结束时若还有活着的子孙，它保持 idle 存活（零 token），等子孙结束；否则子孙会随它一起被管道 EOF 杀掉。
 - **发消息/停止** — `agent_send` 向子进程 stdin 投递消息（运行中入队，当前 turn settled 后送达）；`agent_stop` 关闭 stdin 优雅退出。两者对运行中的 agent 都适用。
-- **Persistent idle** — `persistent: true` 时子进程完成后驻留 idle（零 token）；之后 `agent_send` 可唤醒继续同一上下文，`agent_stop` 结束。完成通知与 widget 行带 `idle` 标记。
+- **Persistent idle** — `persistent: true` 时子进程完成后驻留 idle（零 token）；之后 `agent_send` 可唤醒继续同一上下文，`agent_stop` 结束。完成通知与 widget 行带 `idle` 标记，widget 行仍显示 `model · thinking` 身份 meta（`‖ @zoe — label (model · high)`）。
 - **Attach / 复盘** — sub-agent 会话存储在 `<agent 目录>/subagent-sessions/`（见[配置](#配置)）。在主会话里找到 session 路径（agent_spawn 调用结果或完成通知卡片），执行 `pi --session <path>`——通知里也带 path，直接问 LLM 也行。
 - **Graceful turn limits（默认不限，opt-in）** — 不设隐藏 deadline：子 agent 一直跑到完成或被停，除非你传 `timeoutMs`。不做 token 限制——用量既显示在通知卡上，也**记进本会话自己的总计**：footer 的 cost、`/session` 的 cost 总计与按模型拆分。也就是说 footer 覆盖的是整棵树的模型调用，不只是顶层——而且子代理**跑的过程中**就在涨（每 5s 汇总一次），所以结束时那一次跳变最多只是最后几秒，而不是整段。两类刻意不重复记账：摘要/压缩的用量（没有模型身份）与 resume 会话的历史（在它跑过的地方已经算过）；退出时仍在跑的代理有约 1.5s 上报它最后一轮，整个退出最多等约 2s。设 `PI_SUBAGENT_USAGE=off` 关掉整套记账（见[环境变量](#环境变量)），footer 回到只算父会话自己。
 

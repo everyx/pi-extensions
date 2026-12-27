@@ -16,6 +16,12 @@ import {
 	type WidgetRow,
 } from "../widget.js";
 
+const plainTheme = {
+	fg: (_color: string, s: string) => s,
+	bold: (s: string) => s,
+	italic: (s: string) => s,
+} as never;
+
 /** Captures the widget's render function through a mock ui.setWidget. */
 function capture(ui: { setWidget: ExtensionUIContext["setWidget"] }) {
 	let render: ((width?: number) => string[]) | undefined;
@@ -566,6 +572,183 @@ describe("nested rows (indent)", () => {
 			new Spinner(),
 		);
 		assert.deepEqual(a, b);
+	});
+});
+
+describe("StatusWidget — identity meta on the title line", () => {
+	const lineFor = (item: WidgetItem, width = 80, th = plainTheme): string =>
+		renderWidgetItemLine(item, th, new Spinner(), width)[0] ?? "";
+
+	it("renders model · thinking before the live state for running/idle/queued/done/failed/stopped", () => {
+		const meta = ["anthropic/claude-sonnet-4", "high"];
+		assert.match(
+			lineFor({ id: "r", title: "task", startedAt: Date.now() - 42_000, status: "running", meta }),
+			/\(anthropic\/claude-sonnet-4 · high · \d+\.\ds\)$/,
+		);
+		assert.equal(
+			lineFor({ id: "i", title: "@zoe — 驻留探索代理", startedAt: 0, status: "idle", meta }),
+			" ‖ @zoe — 驻留探索代理 (anthropic/claude-sonnet-4 · high)",
+		);
+		assert.equal(
+			lineFor({ id: "q", title: "@max — 任务", startedAt: 0, status: "queued", meta }),
+			" ⧗ @max — 任务 (anthropic/claude-sonnet-4 · high · queued)",
+		);
+		assert.match(
+			lineFor({ id: "d", title: "task", startedAt: 0, status: "done", meta }),
+			/\(anthropic\/claude-sonnet-4 · high · done\)$/,
+		);
+		assert.match(
+			lineFor({ id: "f", title: "task", startedAt: 0, status: "failed", meta }),
+			/\(anthropic\/claude-sonnet-4 · high · failed\)$/,
+		);
+		assert.match(
+			lineFor({ id: "s", title: "task", startedAt: 0, status: "stopped", meta }),
+			/\(anthropic\/claude-sonnet-4 · high · stopped\)$/,
+		);
+	});
+
+	it("shows both, one, or absent meta fields without dangling separators", () => {
+		assert.match(
+			lineFor({ id: "b", title: "t", startedAt: 0, status: "done", meta: ["model", "high"] }),
+			/ \(model · high · done\)$/,
+		);
+		assert.match(lineFor({ id: "m", title: "t", startedAt: 0, status: "done", meta: ["model"] }), / \(model · done\)$/);
+		assert.match(lineFor({ id: "h", title: "t", startedAt: 0, status: "done", meta: ["high"] }), / \(high · done\)$/);
+		assert.match(lineFor({ id: "x", title: "t", startedAt: 0, status: "done", meta: [" ", ""] }), / \(done\)$/);
+		assert.match(lineFor({ id: "a", title: "t", startedAt: 0, status: "done" }), / \(done\)$/);
+	});
+
+	it("absent meta is byte-identical to the old rendering", () => {
+		assert.equal(lineFor({ id: "a", title: "t", startedAt: 0, status: "done" }), " ✓ t (done)");
+		assert.equal(lineFor({ id: "a", title: "t", startedAt: 0, status: "failed" }), " ✗ t (failed)");
+		assert.equal(lineFor({ id: "a", title: "t", startedAt: 0, status: "stopped" }), " ■ t (stopped)");
+		assert.equal(lineFor({ id: "a", title: "t", startedAt: 0, status: "queued" }), " ⧗ t (queued)");
+		assert.equal(lineFor({ id: "a", title: "t", startedAt: 0, status: "idle" }), " ‖ t");
+		assert.match(lineFor({ id: "a", title: "t", startedAt: Date.now() - 42_000, status: "running" }), / \(\d+\.\ds\)$/);
+	});
+
+	it("sanitizes meta (newline/ANSI/control) and flattens the title", () => {
+		const line = lineFor({
+			id: "a",
+			title: "a\nb\tc",
+			startedAt: 0,
+			status: "done",
+			meta: ["\x1b[31mmodel\x1b[0m\nfoo", " high\t"],
+		});
+		assert.ok(!line.includes("\n"));
+		assert.ok(!line.includes("\t"));
+		assert.ok(!line.includes("\x1b"));
+		assert.match(line, /a b c \(model foo · high · done\)$/);
+	});
+
+	it("stays width-safe at 80/40/20, deep indent, CJK title, and width < prefix", () => {
+		const item: WidgetItem = {
+			id: "a",
+			title: "检查 CI 配置",
+			startedAt: 0,
+			status: "done",
+			meta: ["anthropic/claude-sonnet-4", "high"],
+		};
+		const wide = lineFor(item, 80);
+		assert.match(wide, /\(anthropic\/claude-sonnet-4 · high · done\)$/);
+		assert.ok(visibleWidth(wide) <= 80);
+		for (const width of [40, 20]) {
+			const line = lineFor(item, width);
+			assert.ok(visibleWidth(line) <= width, `width ${visibleWidth(line)} > ${width}: ${line}`);
+		}
+		const narrow = lineFor(item, 20);
+		assert.match(narrow, / \(done\)$/, "status survives while meta is dropped");
+		assert.ok(!narrow.includes("anthropic"), "meta is the lower priority");
+
+		const deep = lineFor({ ...item, indent: 4 }, 80);
+		assert.match(deep, /\(anthropic\/claude-sonnet-4 · high · done\)$/);
+		assert.ok(visibleWidth(lineFor({ ...item, indent: 4 }, 20)) <= 20);
+
+		// width <= prefix: existing prefix contract, no meta/status suffix budget.
+		const prefixOnly = lineFor({ ...item, indent: 10 }, 10);
+		assert.ok(prefixOnly.startsWith(`${"  ".repeat(10)} ✓ `));
+		assert.ok(!prefixOnly.includes("("));
+	});
+
+	it("drops status when its wrapper cannot fit (narrow width safety exception)", () => {
+		const line = lineFor({ id: "q", title: "task", startedAt: 0, status: "queued", meta: ["model", "high"] }, 8);
+		assert.equal(line, " ⧗ task");
+	});
+
+	it("styles the suffix as one muted ANSI group and stays width-safe with a real theme", () => {
+		const ansiTheme = {
+			fg: (color: string, s: string) =>
+				color === "muted" ? `\x1b[2m${s}\x1b[0m` : color === "bashMode" ? `\x1b[34m${s}\x1b[0m` : `\x1b[32m${s}\x1b[0m`,
+			bold: (s: string) => s,
+			italic: (s: string) => s,
+		} as never;
+		const out = lineFor(
+			{ id: "a", title: "task", startedAt: 0, status: "done", meta: ["model", "high"] },
+			80,
+			ansiTheme,
+		);
+		assert.ok(visibleWidth(out) <= 80);
+		assert.ok(out.includes("\x1b[2m (model · high · done)\x1b[0m"));
+		const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+		assert.ok(!out.replace(ansi, "").includes("\x1b"));
+	});
+});
+
+describe("StatusWidget — meta merge semantics", () => {
+	it("upsert backfills, preserves omitted/empty meta, and replaces with non-empty meta", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents");
+		const lines = capture(ui);
+		w.add({ id: "a", title: "A", startedAt: 0, status: "running" });
+		assert.ok(!lines().some((l) => l.includes("model")));
+
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "idle", meta: ["model", "high"] });
+		assert.match(lines().join("\n"), /\(model · high\)/, "meta backfilled on a state change");
+
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "running" });
+		assert.match(lines().join("\n"), /\(model · high · \d+\.\ds\)/, "omitted meta preserved on idle→running");
+
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "idle", meta: [] });
+		assert.match(lines().join("\n"), /\(model · high\)/, "empty meta does not clear");
+
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "idle", meta: ["\x1b[31m\x1b[0m", "\x07"] });
+		assert.match(lines().join("\n"), /\(model · high\)/, "ANSI/control-only meta does not clear");
+
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "idle", meta: ["new-model", "low"] });
+		const replaced = lines().join("\n");
+		assert.match(replaced, /\(new-model · low\)/);
+		assert.ok(!replaced.includes("model · high"));
+		w.dispose();
+	});
+
+	it("running→idle preserves meta, idle→running updates it", () => {
+		const ui = { setWidget: () => {} } as never;
+		const w = new StatusWidget(ui as ExtensionUIContext, "Agents");
+		const lines = capture(ui);
+		w.add({ id: "a", title: "A", startedAt: 0, status: "running", meta: ["model", "high"] });
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "idle" });
+		assert.match(lines().join("\n"), /\(model · high\)/);
+		w.upsert({ id: "a", title: "A", startedAt: 0, status: "running", meta: ["model2", "low"] });
+		const out = lines().join("\n");
+		assert.match(out, /\(model2 · low · \d+\.\ds\)/);
+		assert.ok(!out.includes("model · high"));
+		w.dispose();
+	});
+
+	it("rebind keeps items and their meta", () => {
+		const ui = (): { setWidget: ExtensionUIContext["setWidget"] } =>
+			({ setWidget: (() => {}) as ExtensionUIContext["setWidget"] }) as never;
+		const first = ui();
+		const w = new StatusWidget(first as never, "Agents");
+		w.add({ id: "a", title: "A", startedAt: 0, status: "idle", meta: ["model", "high"] });
+		w.rebind(undefined);
+		const second = ui();
+		const secondRender = capture(second);
+		w.rebind(second as never);
+		const out = secondRender().join("\n");
+		assert.match(out, /A/);
+		assert.match(out, /\(model · high\)/);
+		w.dispose();
 	});
 });
 

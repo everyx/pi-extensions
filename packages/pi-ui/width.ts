@@ -8,7 +8,7 @@
  * components, which wrap); a structRow is one physical line that always fits.
  */
 
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 /** Collapse whitespace and cut long tails to `max` columns (ellipsis prefix). */
 export function clipTail(s: string, max = 60): string {
@@ -54,6 +54,64 @@ export function safeTitle(title: string | undefined, max?: number): string {
 		.trim();
 	if (max === undefined) return flat;
 	return capPlain(flat, max);
+}
+
+/** One segment of a status widget suffix: plain text, sanitized for a single line. */
+function metaSegment(value: string): string {
+	return replaceControlCharacters(stripTerminalSequences(value)).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Sanitize and trim identity-meta segments, dropping blanks/ANSI-only/control-only
+ * entries. Returns undefined when nothing usable remains.
+ */
+export function normalizeMeta(parts?: readonly string[]): string[] | undefined {
+	const normalized = (parts ?? []).map(metaSegment).filter(Boolean);
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+/**
+ * Budget a widget title-line suffix for its remaining columns: one muted paren
+ * group ` (meta · status)` with identity meta first and live state last.
+ *
+ * Priority is width safety > status > meta > title breathing room: status is
+ * never truncated (dropped when its wrapper cannot fit), meta is head-capped
+ * and dropped when it would leave too little title (`MIN_TITLE`; a long model
+ * may therefore hide thinking), and the caller still assembles the final line
+ * through structRow. Returns the plain suffix (unstyled) and its column width.
+ */
+export function fitMetaRow(opts: { prefix: string; meta?: readonly string[]; status?: string; width: number }): {
+	suffix: string;
+	suffixWidth: number;
+} {
+	const minTitle = 8;
+	const wrapperCost = 3; // " (" + ")"
+	const joinCost = 3; // " · "
+	const prefixWidth = visibleWidth(opts.prefix);
+	const budget = Math.max(0, opts.width - prefixWidth);
+
+	const metaParts = normalizeMeta(opts.meta) ?? [];
+	const statusText = opts.status === undefined ? "" : metaSegment(opts.status);
+	const statusLen = visibleWidth(statusText);
+	const keepStatus = statusText !== "" && wrapperCost + statusLen <= budget;
+
+	const metaText = metaParts.join(" \u00b7 ");
+	let metaOut = "";
+	if (metaText !== "") {
+		const metaMax = keepStatus
+			? budget - wrapperCost - statusLen - joinCost - minTitle
+			: budget - wrapperCost - minTitle;
+		if (metaMax > 1) metaOut = capPlain(metaText, metaMax);
+	}
+
+	const parts = [metaOut, keepStatus ? statusText : ""].filter(Boolean);
+	let suffix = parts.length > 0 ? ` (${parts.join(" \u00b7 ")})` : "";
+	let suffixWidth = visibleWidth(suffix);
+	if (suffixWidth > budget) {
+		suffix = "";
+		suffixWidth = 0;
+	}
+	return { suffix, suffixWidth };
 }
 
 /**
