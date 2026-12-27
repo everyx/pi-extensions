@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.12.0](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.11.1...pi-subagent-v1.12.0) (2026-12-27)
+
+
+### Features
+
+* **pi-subagent:** set default sub-agent model and thinking via env ([3aee318](https://github.com/everyx/pi-extensions/commit/3aee3183602f70ed9af5957dec4525aa39c1272d))
+* **pi-ui, pi-subagent:** show model and thinking on Agents widget rows ([43047eb](https://github.com/everyx/pi-extensions/commit/43047ebf9d2554311be898ccb73b9596ca66b47a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @everyx/pi-ui bumped to 1.6.0
+
 ## [1.11.1](https://github.com/everyx/pi-extensions/compare/pi-subagent-v1.11.0...pi-subagent-v1.11.1) (2026-12-09)
 
 
