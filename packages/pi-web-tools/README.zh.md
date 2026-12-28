@@ -2,7 +2,7 @@
 
 Pi 的 Web 原语——`web_search` + `web_fetch`。
 
-- **`web_search`** — 搜索互联网。请求按保险丝顺序路由过多个 HTTP 搜索通道——TinyFish（需 key，30 req/min）→ Exa → Tavily → Firecrawl（Google 后端；keyless 优先，key 只作升档）——失败自动降级。五个参数：`query`、`recency?`、`allowed_domains?`、`blocked_domains?`、`locale?`。结果语言跟随 query 语言；`locale` 是显式的市场/语言加权。没有 engine 参数——路由对 LLM 完全不可见。
+- **`web_search`** — 搜索互联网。请求按保险丝顺序路由过多个 HTTP 搜索通道——TinyFish（需 key，30 req/min）→ Exa → Tavily → Firecrawl（Google 后端；keyless 优先，key 只作升档）——失败自动降级。Exa 的裸 query 同样先走免费 keyless MCP（有 `EXA_API_KEY` 时也不例外），仅当 MCP 失败才升 keyed API；带过滤/本地化/recency 的 query 跳过 MCP、直走 keyed API。五个参数：`query`、`recency?`、`allowed_domains?`、`blocked_domains?`、`locale?`。结果语言跟随 query 语言；`locale` 是显式的市场/语言加权。没有 engine 参数——路由对 LLM 完全不可见。
 - **`web_fetch`** — 抓取 URL：HTML 页面默认转为 Markdown（LLM / token friendly）；传 `raw: true` 获取原始 HTML（不做任何包装）。非 HTML（SVG/JSON/文本等一切文本）一律原样返回；超大内容截断并给出 /tmp 全文路径（非网页内容不内联预览）；响应 Content-Type 随结果元数据返回；图片（`image/*`，SVG 除外）以多模态 image block 返回——TUI 内联渲染、模型直接消费。直取层在进程内走 Node fetch（尊重 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），并优先索取 `text/markdown` —— 支持 Markdown for Agents 的站会直接返回转换好的正文（实测同一页 16 KB vs HTML 176 KB）；反爬/JS 渲染页自动走渲染保险丝——`firecrawl scrape`（目前无需 key）→ `tinyfish fetch`（需 key）——共享 45s 预算，且只在渲染真能改变答案时才进（404/410、付费墙、额度耗尽、法务封锁都不进）。
 
 两个原语，别无冗余——无内容存储、无 curator、无 PDF/视频提取。
@@ -47,7 +47,7 @@ pi 没有扩展专用的密钥存储（`auth.json` 属于 LLM provider）；「�
 | 变量 | 含义 |
 |---|---|
 | `TINYFISH_API_KEY` | 启用 TinyFish 通道（30 req/min）。2026-11 起其 API 无 key 返回 401，搜索与渲染皆然。 |
-| `EXA_API_KEY` | Exa keyed 模式（全参数）。不设置时 Exa 仍以 MCP keyless 运行（裸 query，3 qps / 150 calls 每天）。 |
+| `EXA_API_KEY` | Exa keyed 升档（全参数）。裸 query 即使有 key 也先走免费 keyless MCP——keyed API 只在 MCP 失败时兜底；带过滤/本地化/recency 的 query 直走 keyed API。不设置时 Exa 仍以 MCP keyless 运行（裸 query，3 qps / 150 calls 每天）。 |
 | `TAVILY_API_KEY` | 启用 Tavily 通道（免费 1,000 credits/月）。 |
 | `FIRECRAWL_API_KEY` | Firecrawl keyed 升档。不设置时通道以 keyless 运行（免费，per-IP 每日上限）。keyless 额度没用完前绝不会动 key——该池与 pi-read-doc 的 OCR 共享。 |
 
@@ -60,4 +60,5 @@ pi 没有扩展专用的密钥存储（`auth.json` 属于 LLM provider）；「�
 ## 注意
 
 - **与 pi-web-access 不兼容**：两者都注册 `web_search` 工具。需卸载其一。
+- 所有通道都失败时，模型收到一条简洁聚合信息（逐个列出失败通道与原因）；配置指引（如该设哪个 key）只留在卡片上，不进模型可见文本。卡片把指引放在聚合行之前、聚合行在最后，所以折叠状态下能看到那条有界的聚合结论——过长的通道错误在聚合里会被截断（带 `…`），全文保留在结构化 failures 里。
 - 设计意图与需求见 [`SPEC.md`](SPEC.md)。

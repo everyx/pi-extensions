@@ -1,5 +1,6 @@
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { createPreviewRuntime } from "@everyx/pi-ui/preview-runtime.js";
+import { summarizeFailures } from "./search/fuse.js";
 import { fetchView, searchView } from "./views.js";
 
 // ── Views (same templates as index.ts) ─────────────────────────
@@ -260,7 +261,23 @@ const pathA: LifecyclePath = {
 	height: 0,
 };
 
-// Path B — web_search failure: pending → error (fuse hit a captcha wall).
+// Path B — web_search failure: pending → error (every channel failed).
+// Bare query (no locale) so the keyless-Exa failure below is coherent — a
+// localized query would skip keyless MCP entirely.
+// Built through summarizeFailures so the story can't drift from the real
+// all-fail rendering: hints first, the aggregate last (tail-fold safe).
+const pathBFailures = [
+	{
+		channel: "exa",
+		error: "Exa keyless MCP rate limit reached",
+		hint: "Set EXA_API_KEY for dedicated Exa limits and credits (create one at https://dashboard.exa.ai/mcp-key).",
+	},
+	{
+		channel: "firecrawl",
+		error: "Firecrawl daily quota exhausted.",
+		hint: "Set FIRECRAWL_API_KEY for higher limits (free).",
+	},
+];
 const pathB: LifecyclePath = {
 	title: "B · web_search failure — searching → failed",
 	phases: [
@@ -271,8 +288,8 @@ const pathB: LifecyclePath = {
 			stream: [
 				{
 					kind: "search",
-					args: { query: "nonexistent query", locale: "zh-CN" },
-					details: { query: "nonexistent query", channel: "firecrawl" },
+					args: { query: "nonexistent query" },
+					details: { query: "nonexistent query", channel: "exa" },
 					isPartial: true,
 				},
 			],
@@ -284,15 +301,13 @@ const pathB: LifecyclePath = {
 			stream: [
 				{
 					kind: "search",
-					args: { query: "nonexistent query", locale: "zh-CN" },
+					args: { query: "nonexistent query" },
 					details: {
-						error: "firecrawl returned no usable results.",
-						data: {
-							channel: "firecrawl",
-							count: 0,
-							startedAt: 1_752_000_000_000,
-							endedAt: 1_752_000_004_200,
-						},
+						error: summarizeFailures(pathBFailures).detail,
+						failures: pathBFailures,
+						query: "nonexistent query",
+						startedAt: 1_752_000_000_000,
+						endedAt: 1_752_000_004_200,
 					},
 					isPartial: false,
 					isError: true,

@@ -1,14 +1,18 @@
 /**
  * pi-web-tools — Exa channel.
  *
- * Dual mode (SPEC: Exa MCP 零配置 + API key 双模):
- *   - no EXA_API_KEY  → MCP endpoint (mcp.exa.ai, JSON-RPC web_search_exa).
- *     The official exa-js SDK requires an API key, so this mode stays on a
- *     hand-rolled MCP call (SSE response). Free tier: 3 qps / 150 calls/day;
- *     bare queries only (query + numResults) — gated by exaSupports().
- *   - with key        → official SDK (exa-js), full param surface incl.
- *     userLocation (Exa's market param — the Bing mkt/cc equivalent per
- *     exa's own migration guide).
+ * Free-first, key as escalation (SPEC: Exa MCP 零配置 + API key 双模):
+ *   - bare queries (query + numResults only) try the keyless MCP endpoint
+ *     (mcp.exa.ai, JSON-RPC web_search_exa) FIRST — even when EXA_API_KEY
+ *     exists, because the free tier (3 qps / 150 calls/day) should be spent
+ *     before credits. The official exa-js SDK requires a key, so the MCP
+ *     mode stays a hand-rolled call (SSE response). Only an MCP failure
+ *     escalates to the keyed SDK, and never after the caller cancels.
+ *   - filtered/localized/recency queries are not keyless-compatible: with a
+ *     key they go straight to the official SDK (exa-js), full param surface
+ *     incl. userLocation (Exa's market param — the Bing mkt/cc equivalent
+ *     per exa's own migration guide); without a key the channel is skipped
+ *     (exaSupports) rather than silently dropping the filters.
  */
 
 import Exa from "exa-js";
@@ -31,12 +35,48 @@ function exaApiKey(): string | null {
 	return key && key.length > 0 ? key : null;
 }
 
+/** Keyless MCP can only honor bare queries (query + numResults). */
+function exaKeylessCompatible(params: WebSearchParams): boolean {
+	return !params.allowed_domains?.length && !params.blocked_domains?.length && !params.recency && !params.locale;
+}
+
 /** Whether this channel can honor the request as-is. Keyless MCP only
  *  exposes query + numResults — filtered/localized requests need the keyed
  *  REST surface, so keyless skips them instead of silently dropping filters. */
 export function exaSupports(params: WebSearchParams): boolean {
 	if (exaApiKey()) return true;
-	return !params.allowed_domains?.length && !params.blocked_domains?.length && !params.recency && !params.locale;
+	return exaKeylessCompatible(params);
+}
+
+const EXA_KEYLESS_RATE_LIMIT_MESSAGE = "Exa keyless MCP rate limit reached";
+const EXA_KEYLESS_RATE_LIMIT_HINT =
+	"Set EXA_API_KEY for dedicated Exa limits and credits (create one at https://dashboard.exa.ai/mcp-key).";
+
+/** Keyless rate-limit failure: concise LLM-safe message, config guidance in a
+ *  UI-only `hint` (SPEC 错误分层) — the vendor's long free-MCP upsell must
+ *  never reach the model or push the real error out of the collapsed card. */
+class ExaKeylessRateLimitError extends Error {
+	readonly hint = EXA_KEYLESS_RATE_LIMIT_HINT;
+	constructor() {
+		super(EXA_KEYLESS_RATE_LIMIT_MESSAGE);
+	}
+}
+
+function isExaKeylessRateLimitText(text: string): boolean {
+	return /rate\s*limit|too many requests|free mcp/i.test(text);
+}
+
+/** Vendor error text can be a multi-paragraph upsell; collapse it to one line
+ *  so prefixes stay scannable and the card's tail-fold shows the real error. */
+function collapseErrorText(text: string): string {
+	return text.replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function isCancellation(err: unknown): boolean {
+	return (
+		err instanceof Error &&
+		(err.name === "AbortError" || /\babort(ed)?\b|\bcancelled\b|\bcanceled\b/i.test(err.message))
+	);
 }
 
 interface ExaMcpRpcResponse {
@@ -47,31 +87,79 @@ interface ExaMcpRpcResponse {
 	error?: { code?: number; message?: string };
 }
 
+/** The AbortError a cancelled caller sees (preserving the signal's own
+ *  AbortError reason when it carries one). */
+function abortError(signal: AbortSignal): Error {
+	const reason: unknown = signal.reason;
+	if (reason instanceof Error && reason.name === "AbortError") return reason;
+	const err = new Error("The operation was aborted");
+	err.name = "AbortError";
+	return err;
+}
+
+/** Race a promise against the caller's abort signal: once cancelled the
+ *  caller stops waiting (no success surfaces after cancellation), while a
+ *  late settle of the underlying promise is simply dropped — its handlers
+ *  here keep a late rejection from going unhandled. This cannot cancel the
+ *  SDK's inner network request, only the wait for it. */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(abortError(signal));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(abortError(signal));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
+}
+
 export async function searchWithExa(params: WebSearchParams, ctx: ChannelSearchContext): Promise<SearchResultItem[]> {
 	const key = exaApiKey();
-	if (!key) {
-		if (!exaSupports(params)) {
-			throw new Error("internal error: keyless Exa cannot honor filtered queries");
-		}
-		return searchExaMcp(params, ctx);
+	if (!exaKeylessCompatible(params)) {
+		if (!key) throw new Error("internal error: keyless Exa cannot honor filtered queries");
+		return searchExaSdk(params, key, ctx.signal);
 	}
-	return searchExaSdk(params, key);
+	try {
+		return await searchExaMcp(params, ctx);
+	} catch (err) {
+		// No key: the MCP error is the answer. With a key: escalate to the keyed
+		// SDK — unless the caller cancelled, which must never spend a credit.
+		if (!key || ctx.signal?.aborted || isCancellation(err)) throw err;
+		return searchExaSdk(params, key, ctx.signal);
+	}
 }
 
 // ── key mode: official SDK (exa-js) ─────────────────────────────
 
-async function searchExaSdk(params: WebSearchParams, apiKey: string): Promise<SearchResultItem[]> {
+async function searchExaSdk(
+	params: WebSearchParams,
+	apiKey: string,
+	signal?: AbortSignal,
+): Promise<SearchResultItem[]> {
+	// Never start a paid request for a caller who already cancelled.
+	if (signal?.aborted) throw abortError(signal);
 	const exa = new Exa(apiKey);
 	const { country } = parseLocale(params.locale);
-	const response = await exa.search(params.query, {
-		type: "auto",
-		numResults: DEFAULT_RESULTS,
-		...(params.allowed_domains?.length ? { includeDomains: params.allowed_domains } : {}),
-		...(params.blocked_domains?.length ? { excludeDomains: params.blocked_domains } : {}),
-		...(params.recency ? { startPublishedDate: recencyToExa(params.recency) } : {}),
-		...(country ? { userLocation: country } : {}),
-		contents: { highlights: true },
-	});
+	const response = await raceWithAbort(
+		exa.search(params.query, {
+			type: "auto",
+			numResults: DEFAULT_RESULTS,
+			...(params.allowed_domains?.length ? { includeDomains: params.allowed_domains } : {}),
+			...(params.blocked_domains?.length ? { excludeDomains: params.blocked_domains } : {}),
+			...(params.recency ? { startPublishedDate: recencyToExa(params.recency) } : {}),
+			...(country ? { userLocation: country } : {}),
+			contents: { highlights: true },
+		}),
+		signal,
+	);
 
 	const results: SearchResultItem[] = (response.results ?? [])
 		.filter((r) => r?.url)
@@ -119,15 +207,18 @@ async function searchExaMcpInner(params: WebSearchParams, ctx: ChannelSearchCont
 
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Exa MCP error ${response.status}: ${text.slice(0, 300)}`);
+		if (response.status === 429 || isExaKeylessRateLimitText(text)) throw new ExaKeylessRateLimitError();
+		throw new Error(`Exa MCP error ${response.status}: ${collapseErrorText(text)}`);
 	}
 
 	// MCP streams the result as SSE (event: message / data: {jsonrpc…}).
 	const body = await response.text();
 	const parsed = parseMcpResponse(body);
 	if (parsed.error) {
+		const raw = parsed.error.message || "Unknown error";
+		if (isExaKeylessRateLimitText(raw)) throw new ExaKeylessRateLimitError();
 		const code = typeof parsed.error.code === "number" ? ` ${parsed.error.code}` : "";
-		throw new Error(`Exa MCP error${code}: ${parsed.error.message || "Unknown error"}`);
+		throw new Error(`Exa MCP error${code}: ${collapseErrorText(raw)}`);
 	}
 	if (parsed.result?.isError) {
 		const message =
@@ -135,7 +226,8 @@ async function searchExaMcpInner(params: WebSearchParams, ctx: ChannelSearchCont
 				?.filter((c) => c.type === "text" && c.text)
 				.map((c) => c.text)
 				.join("\n") || "Exa MCP tool error";
-		throw new Error(`Exa MCP error: ${message.slice(0, 300)}`);
+		if (isExaKeylessRateLimitText(message)) throw new ExaKeylessRateLimitError();
+		throw new Error(`Exa MCP error: ${collapseErrorText(message)}`);
 	}
 
 	const content = parsed.result?.content ?? [];

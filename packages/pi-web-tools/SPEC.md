@@ -67,17 +67,17 @@ web_fetch(url: string, raw?: boolean) → { title, content }
 | 通道 | 免费额度 | key 缺省时 |
 |---|---|---|
 | **TinyFish** | 30 req/min（需 key） | 不可用 —— **2026-11 起服务端强制 key**（search 与 fetch 都是，无 key 返回 401 `MISSING_API_KEY`） |
-| **Exa** | MCP keyless（3 qps / 150 calls/day，仅裸 query） | keyless 运行 |
+| **Exa** | MCP keyless（3 qps / 150 calls/day，仅裸 query；有 key 时裸 query 仍先走免费 MCP、失败才升 keyed；带过滤/locale/recency 直走 keyed） | keyless 运行 |
 | **Tavily** | 1,000 credits/月 | 不可用 |
 | **Firecrawl** | keyless（per-IP 每日上限，Google 后端） | keyless 运行 |
 
-**免费层优先、key 升级**是全链统一模式：exa 无 key 走 MCP（`exaSupports` 把带过滤器的请求让给后续通道）、firecrawl keyless 429 才动 `FIRECRAWL_API_KEY`（该池与 pi-read-doc 的 OCR 共享，搜索尽量不碰）。
+**免费层优先、key 升级**是全链统一模式：exa 的裸 query（仅 query + numResults）先走 keyless MCP——**有 key 也不例外**，MCP 失败（抛错）才升 keyed SDK，取消（signal 已 abort / AbortError）绝不升档花 credits，keyed 也失败时透传 keyed 的错；带过滤/locale/recency 的请求不兼容 keyless，有 key 直走 keyed、无 key 由 `exaSupports` 跳过通道而不是静默丢参数。firecrawl keyless 429 才动 `FIRECRAWL_API_KEY`（该池与 pi-read-doc 的 OCR 共享，搜索尽量不碰）。keyless MCP 的限流文案不直通厂商原文（那段免费额度推销又长又把卡片尾折挤掉真错误）：HTTP 429 或错误文本命中 rate-limit 时归一为一条简洁错误、配置指引单独走 UI hint；其它 MCP 错误只折叠空白后保留 `Exa MCP error …` 前缀。
 
 **429 不都是额度**（2026-12 复核）：keyless 的配额 429 body 带 `reason: requests|credits` 或 `signup_url`；并发队列满、已认证时的按分钟限流也回 429，但**不带**这些字段。只有前者升级 key——否则白烧一个与 OCR 共享的池，还把「等几秒」误报成「等重置」。分类单源在 `search/api/firecrawl-429.ts`，搜索与抓取共用（同一份判断抄两遍，就是漂移的开始）。
 
 **fallback 链**：tinyfish → exa → tavily → firecrawl。链上错误静默降级到下一通道；全灭才报错（failures 进 details）。
 
-**无 key 时仍可用**：exa（MCP keyless）+ firecrawl（keyless）。真实浏览器通道曾作为链尾的无 key 保险丝，2026-10-31 整条移除——见「外部依赖」一节。
+**无 key 时仍可用**：exa（MCP keyless）+ firecrawl（keyless）。（有 key 时 exa 裸 query 只是把 keyed API 当 MCP 失败后的升档，不是默认路径。）真实浏览器通道曾作为链尾的无 key 保险丝，2026-10-31 整条移除——见「外部依赖」一节。
 
 ## 操作符（query 原样透传）
 
@@ -116,8 +116,8 @@ LLM 对搜索操作符有先验知识（`site:` / `filetype:` / `-` / `OR` / 引
 
 ### 错误分层
 
-- **LLM**：收到简洁错误（如 "filetype 需要真实浏览器通道"），**不含安装/配置指引**（细节不进 LLM 上下文）。
-- **用户（TUI）**：看到完整诊断（原因 + 建议），展开可见全部细节（对齐统一视觉语法的折叠预览）。卡片的文字通道只有两个：失败时是 `details.error`（配置指引如 `Set FIRECRAWL_API_KEY…` 经 `summarizeFailures` 拼进这里），成功但有保留时是 meta 里的 `renderWarning`（见渲染链一节）。其余诊断字段（`rendererFailures`、失败记录自己的 `hint`）**没有渲染器读**，单独放着等于没写。
+- **LLM**：收到简洁错误，**不含安装/配置指引**（细节不进 LLM 上下文）。搜索全灭时是 `summarizeFailures` 的聚合信息——逐个列出每个失败通道与原因（`All search channels failed: exa (…); firecrawl (…)`），不是最后一个通道的尾错（只报尾错会让人以为前面的通道没试过）。聚合只保证有界单行：每段错误折叠空白后按码位截断（160 码位、带 `…`），全文留在 `details.failures[].error`，不承诺任意长原文在聚合里完整出现。
+- **用户（TUI）**：看到完整诊断（原因 + 建议），展开可见全部细节（对齐统一视觉语法的折叠预览）。卡片的文字通道只有两个：失败时是 `details.error`（配置指引如 `Set FIRECRAWL_API_KEY…` 经 `summarizeFailures` 拼进这里；**hint 在前、聚合在后**——卡片错误块尾折（折叠只露底部数行），有界的聚合放最后一行，窄终端/长 hint 时也能先看到全通道结论这一行），成功但有保留时是 meta 里的 `renderWarning`（见渲染链一节）。其余诊断字段（`rendererFailures`、失败记录自己的 `hint`）**没有渲染器读**，单独放着等于没写。
 - **无本机安装步骤**：本扩展只依赖 HTTP API，没有需要用户编译或安装的二进制。
 
 ### 错误计划结构
@@ -134,7 +134,7 @@ LLM 对搜索操作符有先验知识（`site:` / `filetype:` / `-` / `OR` / 引
 
 ```ts
 candidatesFor(params, channels): SearchChannel[]          // 链序 ∩ 可用（key/CLI）∩ 能力（supports）
-searchFuse(params, channels, { signal, onAttempt }): Outcome   // walk：failover · 错误累积 · 末错入 LLM
+searchFuse(params, channels, { signal, onAttempt }): Outcome   // walk：failover · 错误累积 · 全灭时聚合信息入 LLM
 ```
 
 - 每通道一个 `available()`（key 非空）+ `supports(params)`（能力门控——keyless Exa 不能兑现过滤器/.locale 时**跳过该通道**而非静默丢参数：SPEC 能力缺失不静默）。
@@ -309,7 +309,7 @@ API key 环境变量（有则升级、无则降级，全部可选）：
 | 变量 | 作用 |
 |---|---|
 | `TINYFISH_API_KEY` | 启用主力通道（免费无限） |
-| `EXA_API_KEY` | Exa 全参数 keyed 模式（无 key = MCP keyless 裸 query） |
+| `EXA_API_KEY` | Exa keyed 升档（裸 query 先免费 MCP、失败才升 keyed；过滤/locale/recency 直走 keyed 全参数；无 key = MCP keyless 裸 query） |
 | `TAVILY_API_KEY` | 启用 Tavily |
 | `FIRECRAWL_API_KEY` | Firecrawl keyed 升档（与 pi-read-doc OCR 共享池，搜索尽量不碰） |
 （没有本机二进制相关配置：真实浏览器通道已移除。）

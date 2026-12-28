@@ -26,22 +26,45 @@ export interface SearchFuseOutcome {
 	results: SearchResultItem[];
 	/** Every failed attempt, in fuse order. */
 	failures: SearchFuseFailure[];
-	/** The LLM-visible error when all candidates failed: the last channel's
-	 *  raw error (the aggregate "All channels failed: …" goes to details). */
-	lastError?: string;
+}
+
+/** Per-segment budget for the aggregate text, in code points (the ellipsis
+ *  included). Channel errors can be multi-line vendor dumps of a few hundred
+ *  chars each; without a bound the one-line aggregate becomes a multi-line
+ *  wall and the tail-fold hides the earlier channels. The full raw error
+ *  stays untouched in `failures[].error` — only this summary is truncated. */
+const MAX_AGGREGATE_ERROR_CODE_POINTS = 160;
+
+/** Collapse whitespace to single spaces and cap to the budget (code-point
+ *  safe via Array.from — a UTF-16 slice could split a surrogate pair). */
+function normalizeFailureError(error: string): string {
+	const collapsed = error.replace(/\s+/g, " ").trim();
+	const points = Array.from(collapsed);
+	if (points.length <= MAX_AGGREGATE_ERROR_CODE_POINTS) return collapsed;
+	return `${points
+		.slice(0, MAX_AGGREGATE_ERROR_CODE_POINTS - 1)
+		.join("")
+		.trimEnd()}…`;
 }
 
 /**
  * The two texts an all-channels-failed outcome needs: `message` for the LLM
- * fallback (terse aggregate), `detail` for the card. The hints are config
- * guidance — only the user can act on them — so they ride the detail text
- * (`details.error` is the one details field the card renders; a `hint` field
- * nothing reads is written to nobody).
+ * fallback (bounded single-line aggregate naming every failed channel),
+ * `detail` for the card. The hints are config guidance — only the user can
+ * act on them — so they ride the detail text (`details.error` is the one
+ * details field the card renders; a `hint` field nothing reads is written
+ * to nobody), but they come FIRST: the card tail-folds its error block
+ * (collapsed shows the bottom lines), so the aggregate must be last or a
+ * long hint — or a narrow terminal — pushes the true all-channels summary
+ * out of view. Bounded + last keeps the *conclusion* visible; it does not
+ * promise arbitrary-length raw errors fit verbatim (full text: failures[]).
  */
 export function summarizeFailures(failures: SearchFuseFailure[]): { message: string; detail: string } {
-	const message = `All search channels failed: ${failures.map((f) => `${f.channel} (${f.error})`).join("; ")}`;
+	const message = `All search channels failed: ${failures
+		.map((f) => `${f.channel} (${normalizeFailureError(f.error)})`)
+		.join("; ")}`;
 	const hints = failures.map((f) => f.hint).filter((h): h is string => Boolean(h));
-	return { message, detail: hints.length ? `${message}\n${hints.join("\n")}` : message };
+	return { message, detail: hints.length ? `${hints.join("\n")}\n${message}` : message };
 }
 
 /** Channels that are available AND can honor this exact request, in fuse
@@ -77,5 +100,5 @@ export async function searchFuse(
 			failures.push({ channel: c.id, error, ...(typeof maybeHint === "string" ? { hint: maybeHint } : {}) });
 		}
 	}
-	return { results: [], failures, lastError: failures[failures.length - 1]?.error };
+	return { results: [], failures };
 }
