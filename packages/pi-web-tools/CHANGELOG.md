@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.4](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.4.3...pi-web-tools-v1.4.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **pi-web-tools:** prefer keyless Exa and show all failed channels ([d99ed4d](https://github.com/everyx/pi-extensions/commit/d99ed4d60bc14d83df344accc3c02e05b613a5a1))
+
 ## [1.4.3](https://github.com/everyx/pi-extensions/compare/pi-web-tools-v1.4.2...pi-web-tools-v1.4.3) (2026-12-27)
 
 
