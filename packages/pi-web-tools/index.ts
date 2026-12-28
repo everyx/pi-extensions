@@ -12,7 +12,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { webFetch } from "./fetch/fetch.js";
 import { buildWebSearchSchema, type WebFetchParams, WebFetchParamsSchema } from "./schema.js";
 import { CHANNELS } from "./search/channels.js";
-import { searchFuse, summarizeFailures } from "./search/fuse.js";
+import { type SearchFuseFailure, searchFuse, summarizeFailures } from "./search/fuse.js";
 import type {
 	ChannelId,
 	FetchToolData,
@@ -67,6 +67,25 @@ type ToolResult = {
 	isError: boolean;
 };
 
+/** Shape an all-channels-failed search into the tool result. Pure on purpose
+ *  (like fetchToolResult): the LLM text is the aggregate naming every failed
+ *  channel — never just the last one's error, which read as if the earlier
+ *  channels had not been tried — while `details.error` carries the bounded
+ *  aggregate plus the UI-only config hints (hints first, aggregate last, so
+ *  the tail-folded collapsed card still shows the aggregate line). */
+export function searchFailureResult(
+	failures: SearchFuseFailure[],
+	params: WebSearchParams,
+	startedAt: number,
+): ToolResult {
+	const { message, detail } = summarizeFailures(failures);
+	return {
+		content: [{ type: "text", text: message }],
+		details: { error: detail, failures, query: params.query, startedAt, endedAt: Date.now() },
+		isError: true,
+	};
+}
+
 async function executeSearch(
 	params: WebSearchParams,
 	signal: AbortSignal | undefined,
@@ -104,12 +123,7 @@ async function executeSearch(
 			isError: true,
 		};
 	}
-	const { message, detail } = summarizeFailures(out.failures);
-	return {
-		content: [{ type: "text", text: out.lastError || message }],
-		details: { error: detail, failures: out.failures, query: params.query, startedAt, endedAt: Date.now() },
-		isError: true,
-	};
+	return searchFailureResult(out.failures, params, startedAt);
 }
 
 // ── web_fetch ────────────────────────────────────────────────────
