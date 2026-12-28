@@ -22,6 +22,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentCompletion } from "../agent-process.js";
+import { SUBAGENT_MODEL_ENV, SUBAGENT_THINKING_ENV } from "../model.js";
 import { MAX_AGENTS_ENV, type QueueEntry } from "../quota.js";
 import type { RegisteredAgent } from "../registry.js";
 import { runSpawnSession, type SpawnOutcome, type SpawnSessionAgent } from "../spawn-session.js";
@@ -35,6 +36,11 @@ import { AgentWidget } from "../widget.js";
 // import, which is why it is dynamic.
 process.env.PI_SUBAGENT_DEPTH = "0";
 delete process.env.PI_SUBAGENT_AGENT_ID;
+// index reads these env defaults/depth at import, so a developer's valid shell
+// exports must not change/disable what these tests exercise.
+delete process.env.PI_SUBAGENT_MAX_DEPTH;
+delete process.env[SUBAGENT_MODEL_ENV];
+delete process.env[SUBAGENT_THINKING_ENV];
 const { default: extension, pumpQueue, startSpawn } = (await import("../index.js")) as typeof import("../index.js");
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; details?: unknown; isError?: boolean };
