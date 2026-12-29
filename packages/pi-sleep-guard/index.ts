@@ -14,8 +14,11 @@
  *                   between turns too)
  *   agent_settled → release "agent" only (fires only when no
  *                   retry/compaction/queued continuation remains)
- *   session_shutdown → release "session" then "agent" (explicit belt &
- *                   suspenders; no releaseAll API)
+ *   session_shutdown → release "session", then "agent", then "manual"
+ *                   (explicit belt & suspenders; no releaseAll API)
+ *   /sleep-guard on|off|status (TUI only) → manual hold; the command
+ *                   takes precedence over the env "session" hold and
+ *                   never touches "agent"
  *
  * Honest boundaries (documented in README):
  *   - User-initiated sleep (lid close, power button, sleep menu) overrides
@@ -23,7 +26,9 @@
  *   - Platforms/backends with no inhibitor binary degrade to a one-time
  *     warning + no-op (能力缺失不静默), never blocking the agent itself.
  *   - Opt-in multiplexer session hold keeps the machine awake while a pi
- *     TUI session is idle, even if that session is forgotten.
+ *     TUI session is idle, even if that session is forgotten. A manual
+ *     `/sleep-guard on` does the same for any interactive TUI session,
+ *     until `/sleep-guard off`, reload, or exit.
  *
  * Config:
  *   PI_SLEEP_GUARD_DISPLAY=1 additionally blocks display off (default:
@@ -50,6 +55,22 @@ export interface NotifyUI {
 export interface SleepGuardLock {
 	acquire(reason?: HoldReason): void;
 	release(reason?: HoldReason): void;
+	readonly active: boolean;
+	reasons(): HoldReason[];
+}
+
+const LOCK_STATE_ORDER: HoldReason[] = ["manual", "session", "agent"];
+
+/**
+ * Honest one-line lock state: held reasons in fixed manual · session ·
+ * agent order plus whether the OS blocker child is actually alive
+ * (reasons can be retained after a failed spawn while blocker is not).
+ */
+export function formatLockState(lock: Pick<SleepGuardLock, "active" | "reasons">): string {
+	const reasons = new Set(lock.reasons());
+	const held = LOCK_STATE_ORDER.filter((reason) => reasons.has(reason));
+	if (held.length === 0) return "idle";
+	return `held: ${held.join(" · ")} (blocker ${lock.active ? "active" : "inactive"})`;
 }
 
 export interface BindSleepGuardOptions {
@@ -67,9 +88,9 @@ export function shouldHoldSession(env: NodeJS.ProcessEnv = process.env): boolean
 	return env[SESSION_HOLD_ENV] === "1" && inMultiplexer(env);
 }
 
-/** Wire pi lifecycle events to the sleep lock. Testable without real UI/spawns. */
+/** Wire pi lifecycle events and the manual command to the sleep lock. Testable without real UI/spawns. */
 export function bindSleepGuard(
-	pi: Pick<ExtensionAPI, "on">,
+	pi: Pick<ExtensionAPI, "on" | "registerCommand">,
 	lock: SleepGuardLock,
 	{ sessionHold, setUi }: BindSleepGuardOptions,
 ): void {
@@ -85,6 +106,32 @@ export function bindSleepGuard(
 	pi.on("session_shutdown", async () => {
 		lock.release("session");
 		lock.release("agent");
+		lock.release("manual");
+	});
+	pi.registerCommand("sleep-guard", {
+		description: "Manually keep this TUI session awake (on/off/status)",
+		handler: async (args, ctx) => {
+			if (ctx.hasUI) setUi?.(ctx.ui);
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("pi-sleep-guard: /sleep-guard is available in interactive TUI sessions only", "warning");
+				return;
+			}
+			const tokens = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+			if (tokens.length === 0 || (tokens.length === 1 && tokens[0] === "status")) {
+				ctx.ui.notify(`pi-sleep-guard: ${formatLockState(lock)}`, "info");
+			} else if (tokens.length === 1 && tokens[0] === "on") {
+				lock.acquire("manual");
+				lock.release("session");
+				const label = lock.active ? "manual ON" : "manual requested";
+				ctx.ui.notify(`pi-sleep-guard: ${label} — ${formatLockState(lock)}`, "info");
+			} else if (tokens.length === 1 && tokens[0] === "off") {
+				lock.release("manual");
+				lock.release("session");
+				ctx.ui.notify(`pi-sleep-guard: manual OFF — ${formatLockState(lock)}`, "info");
+			} else {
+				ctx.ui.notify("pi-sleep-guard: usage: /sleep-guard [on|off|status]", "warning");
+			}
+		},
 	});
 }
 

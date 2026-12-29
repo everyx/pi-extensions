@@ -12,7 +12,7 @@
  * awake. Each pi process (main or `pi --mode rpc` sub-agent child) holds
  * its own lock while any acquisition reason remains: by default only while
  * its own agent runs ("agent"), optionally for an interactive multiplexer
- * session ("session").
+ * session ("session") or an explicit manual TUI hold ("manual").
  *
  * Platform holders (all zero-dependency, no native addons):
  *   darwin  caffeine(1): `caffeinate -i [-d] -w <our pid>` — kernel waits on us
@@ -61,7 +61,7 @@ export function buildHolder(
 					"--what",
 					"sleep:idle",
 					"--why",
-					"pi agent running",
+					"pi-sleep-guard",
 					"sh",
 					"-c",
 					`while kill -0 ${opts.watcherPid} 2>/dev/null; do sleep ${WATCH_INTERVAL_SECONDS}; done`,
@@ -102,11 +102,11 @@ export interface WakeLockOptions {
 }
 
 /** Why this process is holding (or asked to hold) its sleep inhibitor. */
-export type HoldReason = "agent" | "session";
+export type HoldReason = "agent" | "session" | "manual";
 
 /**
  * Idempotent lock around one holder child process, keyed by independent
- * reasons ("agent", "session"). Overlapping acquires for the same reason
+ * reasons ("agent", "session", "manual"). Overlapping acquires for the same reason
  * are collapsed (e.g. agent retries/compaction); the holder is dropped only
  * when the last reason is released. This prevents both a leaked inhibitor
  * (agent_start firing twice) and an agent_settled dropping a session hold.
@@ -135,6 +135,11 @@ export class WakeLock {
 	/** True only when a holder process is verifiably alive right now. */
 	get active(): boolean {
 		return this.#child !== null;
+	}
+
+	/** Snapshot copy of held reasons; mutating it cannot affect the lock. */
+	reasons(): HoldReason[] {
+		return [...this.#reasons];
 	}
 
 	acquire(reason: HoldReason = "agent"): void {

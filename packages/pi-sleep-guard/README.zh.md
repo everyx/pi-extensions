@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README.zh.md)
 
-**LLM 干活时机器不睡：默认所有 turn 结束即恢复；开启复用器会话常亮后，整个交互 TUI 会话期间保持不休眠。**
+**LLM 干活时机器不睡：默认所有 turn 结束即恢复；开启复用器会话常亮后，整个交互 TUI 会话期间保持不休眠；也可以在任意交互 TUI 里用 `/sleep-guard on` 随时手动钉住。**
 
 ```
 你： 跑一遍全量测试，再让子 agent 深度调研这个问题
@@ -10,6 +10,7 @@
   → 子 agent（独立 pi 进程）各自运行时，各自持锁
   → 默认所有 turn 结束的瞬间，休眠策略恢复原样
   → 可选：tmux/screen/Zellij 里的 TUI 会话从 session_start 一直持锁到 session_shutdown
+  → 或随时：/sleep-guard on 手动钉住，/sleep-guard off 释放
 ```
 
 ## 为什么需要它？
@@ -45,6 +46,8 @@ OS 对休眠抑制器是"任一持有即阻止"语义：主 agent 和子代理�
   后台 / persistent 全形态）：默认每个子进程自己精确持锁。
 - **可选 — 复用器会话常亮**：识别到复用器的交互式 TUI 会话可从
   `session_start` 持锁到 `session_shutdown`，包括空闲时段（见下节）。
+- **可选 — 手动常亮（`/sleep-guard on`）**：任意交互式 TUI 会话可按需
+  手动钉住，直到 `/sleep-guard off`、`/reload` 或退出（见下节）。
 - **不承诺 — 其他后台实现**：以 `pi --mode rpc` 运行的免费获得覆盖；
   其余形态只有主 agent 级保护。
 
@@ -61,6 +64,44 @@ OS 对休眠抑制器是"任一持有即阻止"语义：主 agent 和子代理�
   屏幕照常熄灭，你可以正常锁屏走人）。
 - `PI_SLEEP_GUARD_MUX_HOLD=1` — 可选复用器会话常亮，对交互式 TUI 会话生效
   （默认关闭）。
+
+## 手动常亮（`/sleep-guard`，仅 TUI）
+
+不需要任何环境设置，任意交互式 TUI 会话中可用：
+
+```
+/sleep-guard on       # 把当前会话钉住保持清醒
+/sleep-guard           # 等同于 /sleep-guard status
+/sleep-guard status
+/sleep-guard off      # 释放手动持锁
+```
+
+每条命令执行后都会如实回执当前状态，例如
+`pi-sleep-guard: manual ON — held: manual (blocker active)`、
+`pi-sleep-guard: manual OFF — idle`；`status` 只回执状态本身。原因按
+`manual · session · agent` 的固定顺序列出，blocker 如实报告
+`active`/`inactive`（spawn 失败时原因可能保留但 blocker 并不存在，此时
+`on` 如实回执 `manual requested — held: manual (blocker inactive)`，不谎称 ON）。
+
+优先级语义：手动命令高于 env 的会话常亮，且从不触碰 agent：
+
+| 命令 | 效果 |
+| --- | --- |
+| `on` | 先获取 `manual` 再释放 `session`（手动替换 env 会话持锁；先获取避免 holder 被杀再重启的抖动） |
+| `off` | 先释放 `manual` 再释放 `session`（同样覆盖 env 会话持锁；运行中的 agent 仍持锁到 `agent_settled`） |
+| `status` / 无参数 | 只报告，不修改任何持锁 |
+
+其余输入（如 `toggle`、未知单词、多个单词）会收到 usage 警告。该命令
+仅限 TUI：RPC/print/JSON 会话里它是空操作并给出警告，且门控在参数
+解析之前。
+
+手动持锁只属于当前会话，不写入任何设置或环境。`/reload`（以及
+new/resume/fork 构建的新实例）会把它重置回 env 基线：若设置了
+`PI_SLEEP_GUARD_MUX_HOLD=1` 且在识别到的复用器内，新
+`session_start` 会重新获取 `session` 持锁。忘记执行
+`/sleep-guard off` 的手动持锁会一直把机器钉在清醒状态，直到执行
+`off` 或 pi 退出；holder 子进程仍监视 pi 的 pid，随 pi 一同退出，
+崩溃也不会留下孤儿 blocker。
 
 ## 复用器会话常亮（可选）
 
@@ -81,13 +122,15 @@ OS 对休眠抑制器是"任一持有即阻止"语义：主 agent 和子代理�
 
 生命周期：`session_start` 获取 `session` 原因，`session_shutdown` 释放；
 `agent_settled` 只释放 `agent` 原因，所以空闲期间 `session` 原因继续让
-holder 存活；`session_shutdown` 会显式两个原因都释放。不设置该变量时行为
-与以前完全一致。
+holder 存活；`session_shutdown` 依次显式释放 `session`、`agent`、`manual`。
+不设置该变量时行为与以前完全一致。
 
 诚实的边界：
 
 - 忘记或遗弃的复用器会话会把机器钉在清醒状态，直到 pi 退出或被 kill。
   holder 子进程仍监视 pi 的 pid，pi 死亡会自行退出。
+- 忘记关掉的 `/sleep-guard on` 同理：持续钉住，直到 `/sleep-guard off`、
+  `/reload` 或退出。
 - 用户主动睡眠（合盖、电源键、睡眠菜单）在任何平台仍优先。
 - 它不维持 SSH 连接、网络或远程服务存活，只阻止本地系统睡眠。
 - Linux 上 holder 使用 `systemd-inhibit --what=sleep:idle`；与既有 holder
