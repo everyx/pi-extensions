@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
-import { buildHolder, type Spawner, WakeLock } from "../wake-lock.js";
+import { buildHolder, type HoldReason, type Spawner, WakeLock } from "../wake-lock.js";
 
 const PID = 4242;
 
@@ -20,6 +20,7 @@ describe("buildHolder", () => {
 		const plan = buildHolder("linux", { display: false, watcherPid: PID });
 		assert.equal(plan?.cmd, "systemd-inhibit");
 		assert.ok(plan?.args.includes("sleep:idle"));
+		assert.equal(plan?.args[(plan?.args.indexOf("--why") ?? -1) + 1], "pi-sleep-guard");
 		const sh = plan?.args.at(-1) ?? "";
 		assert.match(sh, new RegExp(`kill -0 ${PID}`));
 		assert.match(sh, /sleep 5/);
@@ -152,6 +153,100 @@ describe("WakeLock", () => {
 		assert.equal(children[0].killed, true);
 	});
 
+	it("reasons() returns a snapshot copy that cannot mutate the lock", () => {
+		const { lock } = harness();
+		lock.acquire("agent");
+		const snapshot = lock.reasons();
+		assert.deepEqual(snapshot, ["agent"]);
+		snapshot.push("manual");
+		snapshot.length = 0;
+		assert.deepEqual(lock.reasons(), ["agent"]);
+		assert.notEqual(lock.reasons(), lock.reasons(), "each call returns a fresh array");
+		assert.equal(lock.active, true);
+		lock.release("agent");
+		assert.deepEqual(lock.reasons(), []);
+	});
+
+	it("manual overlaps agent + session: holder survives until the last reason is released (all orders)", () => {
+		const orders: HoldReason[][] = [
+			["manual", "session", "agent"],
+			["manual", "agent", "session"],
+			["session", "manual", "agent"],
+			["session", "agent", "manual"],
+			["agent", "manual", "session"],
+			["agent", "session", "manual"],
+		];
+		for (const order of orders) {
+			const { lock, children } = harness();
+			lock.acquire("agent");
+			lock.acquire("session");
+			lock.acquire("manual");
+			assert.equal(children.length, 1, order.join(","));
+			assert.deepEqual(new Set(lock.reasons()), new Set<HoldReason>(["agent", "session", "manual"]));
+			for (const [index, reason] of order.entries()) {
+				lock.release(reason);
+				const last = index === order.length - 1;
+				assert.equal(lock.active, !last, `${order.join(" -> ")}: after releasing ${reason}`);
+				assert.equal(children[0].killed, last, `${order.join(" -> ")}: killed only at the end`);
+			}
+		}
+	});
+
+	it("duplicate manual acquires collapse; one manual release drops only manual", () => {
+		const { lock, children } = harness();
+		lock.acquire("manual");
+		lock.acquire("manual");
+		lock.acquire("agent");
+		assert.equal(children.length, 1);
+		assert.deepEqual(new Set(lock.reasons()), new Set<HoldReason>(["manual", "agent"]));
+		lock.release("manual");
+		assert.equal(lock.active, true, "agent still holding");
+		lock.release("manual");
+		assert.equal(lock.active, true, "second manual release is a no-op");
+		lock.release("agent");
+		assert.equal(lock.active, false);
+		assert.equal(children[0].killed, true);
+	});
+
+	it("releasing manual while never on is a no-op (idle and while agent holds)", () => {
+		const { lock, children } = harness();
+		lock.release("manual");
+		assert.equal(children.length, 0);
+		assert.deepEqual(lock.reasons(), []);
+		lock.acquire("agent");
+		lock.release("manual");
+		assert.equal(lock.active, true);
+		assert.deepEqual(lock.reasons(), ["agent"]);
+		lock.release("agent");
+		assert.equal(lock.active, false);
+	});
+
+	it("failed spawn retains the manual reason while inactive; a retry re-spawns", () => {
+		const children: FakeChild[] = [];
+		const warnings: unknown[] = [];
+		let attempts = 0;
+		const lock = new WakeLock("linux", {
+			spawn: () => {
+				attempts++;
+				if (attempts === 1) throw new Error("boom");
+				const c = fakeChild();
+				children.push(c);
+				return c as never;
+			},
+			warn: (f) => warnings.push(f),
+		});
+		lock.acquire("manual");
+		assert.equal(lock.active, false);
+		assert.deepEqual(lock.reasons(), ["manual"], "manual reason retained despite failed spawn");
+		lock.acquire("manual");
+		assert.equal(attempts, 2);
+		assert.equal(lock.active, true);
+		assert.deepEqual(warnings, [{ reason: "spawn-failed", detail: "boom" }]);
+		lock.release("manual");
+		assert.equal(lock.active, false);
+		assert.deepEqual(lock.reasons(), []);
+	});
+
 	it("session_shutdown-style release of both reasons drops the holder", () => {
 		const { lock, children } = harness();
 		lock.acquire("session");
@@ -243,6 +338,7 @@ describe("WakeLock", () => {
 		const { lock, children, warnings } = harness();
 		lock.release("agent");
 		lock.release("session");
+		lock.release("manual");
 		assert.equal(children.length, 0);
 		assert.equal(lock.active, false);
 		assert.deepEqual(warnings, []);

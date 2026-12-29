@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README.zh.md)
 
-Keeps the machine awake while pi agents are running — by default releases the moment every turn settles; with the opt-in multiplexer session hold it stays held for the whole interactive TUI session.
+Keeps the machine awake while pi agents are running — by default releases the moment every turn settles; with the opt-in multiplexer session hold it stays held for the whole interactive TUI session, and `/sleep-guard on` holds it manually on demand in any interactive TUI session.
 
 ## How it works
 
@@ -33,6 +33,9 @@ dies — a crash can never leave an orphan blocking sleep.
 - **Opt-in multiplexer session hold**: interactive TUI sessions inside a
   recognized multiplexer can stay held from `session_start` to
   `session_shutdown`, including idle time; see below.
+- **Manual opt-in (`/sleep-guard on`)**: any interactive TUI session can be
+  pinned awake on demand until `/sleep-guard off`, `/reload`, or exit;
+  see below.
 - Other background-agent implementations: not promised. If they run as pi RPC
   children they are covered for free; otherwise only main-agent protection applies.
 
@@ -49,6 +52,46 @@ dies — a crash can never leave an orphan blocking sleep.
   only, the screen may blank normally).
 - `PI_SLEEP_GUARD_MUX_HOLD=1` — opt-in multiplexer session hold for an
   interactive TUI session (default: off).
+
+## Manual hold (`/sleep-guard`, TUI only)
+
+No environment setup needed — in any interactive TUI session:
+
+```
+/sleep-guard on       # pin this session awake
+/sleep-guard           # same as: /sleep-guard status
+/sleep-guard status
+/sleep-guard off      # release the manual hold
+```
+
+Every command acknowledges with the honest post-action state, e.g.
+`pi-sleep-guard: manual ON — held: manual (blocker active)`,
+`pi-sleep-guard: manual OFF — idle`, or just the state for `status`.
+Reasons are listed in fixed `manual · session · agent` order, and the
+blocker is reported `active`/`inactive` as it actually is (a failed spawn
+can leave reasons held with no live blocker — then `on` honestly replies
+`manual requested — held: manual (blocker inactive)` instead of claiming ON).
+
+Precedence semantics — the manual command wins over the env session hold,
+and never touches the agent:
+
+| Command | Effect |
+| --- | --- |
+| `on` | acquire `manual`, then release `session` (manual replaces the env session hold; acquiring first avoids holder kill/restart churn) |
+| `off` | release `manual`, then release `session` (also overrides the env session hold; a running agent keeps holding until `agent_settled`) |
+| `status` / no argument | report only; no mutation |
+
+Anything else (`toggle`, unknown words, more than one word) prints a usage
+warning. The command is TUI-only: in RPC/print/JSON sessions it is a no-op
+with a warning, checked before the argument is even parsed.
+
+The manual hold is session-scoped — nothing is persisted to settings or
+environment. `/reload` (and new/resume/fork, which build a fresh instance)
+resets it and returns to the env baseline: with
+`PI_SLEEP_GUARD_MUX_HOLD=1` in a recognized multiplexer the `session` hold
+is reacquired on the fresh `session_start`. A forgotten manual hold pins
+the machine awake until `/sleep-guard off` or pi exits; the holder child
+still watches pi's pid and dies with it, so a crash never orphans a blocker.
 
 ## Multiplexer session hold (opt-in)
 
@@ -72,13 +115,16 @@ All of these must hold:
 Lifecycle: the session reason is acquired on `session_start` and released on
 `session_shutdown`. `agent_settled` releases only the agent reason, so the
 session reason keeps the holder alive across idle periods; `session_shutdown`
-releases both. Default behavior without the variable is unchanged.
+releases `session`, then `agent`, then `manual`. Default behavior without
+the variable is unchanged.
 
 Honest boundaries:
 
 - A forgotten or abandoned multiplexer session keeps the machine awake until
   pi exits or is killed. The holder child still watches pi's pid and exits if
   pi dies.
+- The same applies to a forgotten `/sleep-guard on`: it pins the machine
+  awake until `/sleep-guard off`, `/reload`, or exit.
 - User-initiated sleep (lid close, power button, sleep menu) still wins on all
   platforms.
 - This does not keep SSH connections, the network, or remote services alive;
