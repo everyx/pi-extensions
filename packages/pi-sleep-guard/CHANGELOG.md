@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/everyx/pi-extensions/compare/pi-sleep-guard-v1.1.0...pi-sleep-guard-v1.2.0) (2026-12-29)
+
+
+### Features
+
+* **pi-sleep-guard:** add /sleep-guard manual hold command ([78360a9](https://github.com/everyx/pi-extensions/commit/78360a946920f81393bc0a376e8901911c964e45))
+
 ## [1.1.0](https://github.com/everyx/pi-extensions/compare/pi-sleep-guard-v1.0.2...pi-sleep-guard-v1.1.0) (2026-12-27)
 
 
