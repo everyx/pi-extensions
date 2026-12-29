@@ -3,6 +3,6 @@
 	"packages/pi-ui": "1.6.0",
 	"packages/pi-web-tools": "1.4.4",
 	"packages/pi-read-doc": "1.1.6",
-	"packages/pi-sleep-guard": "1.1.0",
+	"packages/pi-sleep-guard": "1.2.0",
 	"packages/pi-status-line": "1.1.1"
 }
