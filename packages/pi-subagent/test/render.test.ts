@@ -149,3 +149,110 @@ test("safeTitle caps long titles with a trailing ellipsis", () => {
 	assert.equal(out.length, 40);
 	assert.equal(out.endsWith("…"), true);
 });
+
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { setCompactEnabled } from "@everyx/pi-ui/compact.js";
+import { renderSubagentMessage } from "../render.js";
+
+const notif = (status: "completed" | "failed" | "stopped") => ({
+	details: {
+		report_id: "a1:9",
+		status,
+		agent_id: "a1",
+		label: "research db schema",
+		result: "found 5 tables",
+		usage: { durationMs: 27500, tokens: 1250, toolUses: 3 },
+	},
+});
+
+test("compact notification: one line for every status, width-capped", () => {
+	setCompactEnabled(true);
+	try {
+		for (const [status, word] of [
+			["completed", "completed"],
+			["failed", "failed"],
+			["stopped", "stopped"],
+		] as const) {
+			const comp = renderNotification(notif(status), { expanded: false }, theme);
+			for (const w of [40, 80, 120]) {
+				const lines = render(comp, w);
+				assert.equal(lines.length, 1, `${status} @${w} is one physical line`);
+				assert.ok(visibleWidth(lines[0]) <= w, `${status} @${w} fits: ${JSON.stringify(strip(lines[0]))}`);
+			}
+			const text = strip(render(comp, 120)[0]);
+			assert.ok(text.includes(word), `${status} word: ${text}`);
+			assert.ok(text.includes("research db schema"), text);
+			if (status === "failed") assert.ok(text.includes("✗"), text);
+			if (status === "completed") assert.ok(text.includes("✓"), text);
+		}
+	} finally {
+		setCompactEnabled(false);
+	}
+});
+
+test("compact notification: expanded shows the full card again", () => {
+	setCompactEnabled(true);
+	try {
+		const comp = renderNotification(notif("failed"), { expanded: true }, theme);
+		const text = renderText(comp, 120);
+		assert.ok(text.includes("found 5 tables"), "result body back when expanded");
+	} finally {
+		setCompactEnabled(false);
+	}
+});
+
+test("compact off: notification unchanged (full card)", () => {
+	setCompactEnabled(false);
+	const comp = renderNotification(notif("completed"), { expanded: false }, theme);
+	const text = renderText(comp, 120);
+	assert.ok(text.includes("found 5 tables"), "body present");
+	assert.ok(text.includes('✓ Agent "research db schema" completed'), text);
+});
+
+test("subagent-message renderer: undefined unless compact && !expanded", () => {
+	const msg = { content: "[from a1] hello parent", details: { from: "a1", message: "hello parent" } };
+	setCompactEnabled(false);
+	assert.equal(renderSubagentMessage(msg, { expanded: false }, theme), undefined);
+	setCompactEnabled(true);
+	try {
+		assert.equal(renderSubagentMessage(msg, { expanded: true }, theme), undefined, "expanded -> pi default");
+		const comp = renderSubagentMessage(msg, { expanded: false }, theme);
+		assert.ok(comp, "compact returns a component");
+		const lines = render(comp as never, 80);
+		assert.equal(lines.length, 1);
+		assert.ok(strip(lines[0]).includes("[from a1]"), strip(lines[0]));
+		assert.ok(strip(lines[0]).includes("hello parent"), strip(lines[0]));
+		// Narrow width: still one line, still fits.
+		const narrow = render(comp as never, 24);
+		assert.equal(narrow.length, 1);
+		assert.ok(visibleWidth(narrow[0]) <= 24, JSON.stringify(strip(narrow[0])));
+	} finally {
+		setCompactEnabled(false);
+	}
+});
+
+test("subagent-message renderer: falls back to content text without details", () => {
+	setCompactEnabled(true);
+	try {
+		const comp = renderSubagentMessage({ content: "plain text\nsecond line" }, { expanded: false }, theme);
+		assert.ok(comp);
+		const lines = render(comp as never, 80);
+		assert.equal(lines.length, 1);
+		assert.ok(strip(lines[0]).includes("plain text second line"), strip(lines[0]));
+
+		const blocks = renderSubagentMessage(
+			{
+				content: [
+					{ type: "text", text: "block one" },
+					{ type: "text", text: "block two" },
+				],
+			},
+			{ expanded: false },
+			theme,
+		);
+		assert.ok(blocks);
+		assert.ok(strip(render(blocks as never, 80)[0]).includes("block one block two"));
+	} finally {
+		setCompactEnabled(false);
+	}
+});

@@ -8,12 +8,61 @@
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type CardIcon, type Component, errorIcon, stoppedIcon, successIcon } from "@everyx/pi-ui/card.js";
+import { getCompactEnabled } from "@everyx/pi-ui/compact.js";
 import { formatDuration } from "@everyx/pi-ui/spinner.js";
+import { fitMetaRow, safeTitle, structRow } from "@everyx/pi-ui/width.js";
 import { type CardBody, renderNoDetailsCard, renderNotificationCard } from "./card.js";
 import type { NotificationDetails } from "./types.js";
 
 function formatTokens(n: number): string {
 	return n.toLocaleString("en-US");
+}
+
+/** One width-safe physical line component (compact message cards). */
+function oneLine(renderLine: (width: number) => string): Component {
+	return {
+		render: (width: number) => [renderLine(width)],
+		invalidate: () => {},
+	} as Component;
+}
+
+/** Extract plain text from a custom message's content (string or text blocks). */
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((c) => c && typeof c === "object" && (c as { type?: unknown }).type === "text")
+			.map((c) => String((c as { text?: unknown }).text ?? ""))
+			.join("\n");
+	}
+	return "";
+}
+
+/**
+ * Compact `subagent-message` line: `[from <id>] <message>` flattened to one
+ * width-safe physical line. Registered renderer returns undefined unless
+ * compact is on and the message is not expanded, so normal/expanded render
+ * is pi's exact default.
+ */
+export function renderSubagentMessage(
+	message: { content?: unknown; details?: { from?: string; message?: string } },
+	options: { expanded: boolean },
+	theme: Theme,
+): Component | undefined {
+	if (!getCompactEnabled() || options.expanded) return undefined;
+	const from = message.details?.from;
+	const text = message.details?.message ?? messageText(message.content);
+	const head = from ? `[from ${from}] ` : "";
+	const flat = `${head}${text}`.replace(/[\r\n\t]+/g, " ").trim();
+	return oneLine((width) =>
+		structRow({
+			prefix: "",
+			content: flat,
+			width,
+			keep: "tail",
+			styleContent: (c) => theme.fg("customMessageText", c),
+		}),
+	);
 }
 
 /** Background-agent completion card: ✓/✗/■ + status word + usage meta. */
@@ -54,6 +103,25 @@ export function renderNotification(
 	// The old events channel died with pi-subagent's own renderCard — pi-ui's
 	// renderCardUi only renders extra/error/message.
 	const body: CardBody = d.result?.trim() ? { message: d.result.trim() } : {};
+
+	// Compact mode (pi-compact's shared flag): every status collapses to one
+	// width-safe line — icon + status word carry the outcome — unless the
+	// user expanded (Ctrl+O is the escape hatch back to the full card).
+	if (getCompactEnabled() && !expanded) {
+		const glyph = icon.glyph;
+		const plainPrefix = `${glyph} Agent "${safeTitle(d.label)}" ${status.text}`;
+		return oneLine((width) => {
+			const fit = fitMetaRow({ prefix: plainPrefix, meta: metaParts, width });
+			const suffix = ` ${theme.fg(status.color, status.text)}${fit.suffix ? theme.fg("muted", fit.suffix) : ""}`;
+			return structRow({
+				prefix: `${theme.fg(icon.color, glyph)} ${theme.fg("toolTitle", theme.bold("Agent"))} `,
+				content: `"${safeTitle(d.label)}"`,
+				suffix,
+				width,
+				styleContent: (c) => theme.fg("bashMode", c),
+			});
+		});
+	}
 
 	return renderNotificationCard(
 		{

@@ -56,7 +56,7 @@ import { PendingReports } from "./pending.js";
 import { type AgentMessage, formatFrom, stripIdRef } from "./protocol.js";
 import { MAX_AGENTS_ENV, type QueueClaim, type QueueEntry, readMaxAgents, SpawnQueue } from "./quota.js";
 import { AgentRegistry, type RegisteredAgent, type WidgetSurface } from "./registry.js";
-import { renderNotification } from "./render.js";
+import { renderNotification, renderSubagentMessage } from "./render.js";
 import { resolveSpawnId, writeIdentity } from "./session-identity.js";
 import {
 	CANCELED_BEFORE_START,
@@ -1369,6 +1369,9 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Notification card (user side) ───────────────────
 	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderNotification);
+	// Child→parent messages: default rendering unless compact mode collapses
+	// them to one line (renderSubagentMessage returns undefined otherwise).
+	pi.registerMessageRenderer("subagent-message", renderSubagentMessage);
 
 	// Confirm promptly so the queued line disappears with the report card,
 	// not at the end of the parent's run. This retires tracking immediately;

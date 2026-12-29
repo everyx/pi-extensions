@@ -54,6 +54,18 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  packages/pi-compact:
+    dependencies:
+      '@earendil-works/pi-coding-agent':
+        specifier: 'catalog:'
+        version: 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.0)(ws@8.21.1)(zod@3.25.76)
+      '@earendil-works/pi-tui':
+        specifier: 'catalog:'
+        version: 1.8.0
+      '@everyx/pi-ui':
+        specifier: workspace:*
+        version: link:../pi-ui
+
   packages/pi-read-doc:
     dependencies:
       '@earendil-works/pi-coding-agent':

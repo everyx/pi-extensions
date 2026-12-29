@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README.zh.md)
 
-My personal [pi](https://github.com/earendil-works/pi) extensions — five publishable extensions plus pi-ui, the shared UI library they build on.
+My personal [pi](https://github.com/earendil-works/pi) extensions — six publishable extensions plus pi-ui, the shared UI library they build on.
 
 | Package | What it is |
 |---|---|
@@ -10,11 +10,12 @@ My personal [pi](https://github.com/earendil-works/pi) extensions — five publi
 | [`@everyx/pi-web-tools`](./packages/pi-web-tools/README.md) | Web primitives — search + URL fetch (URL → Markdown), channel-routed + rate-limited. |
 | [`@everyx/pi-sleep-guard`](./packages/pi-sleep-guard/README.md) | Block system sleep while any pi agent runs — per-process caffeinate/systemd-inhibit. |
 | [`@everyx/pi-status-line`](./packages/pi-status-line/README.md) | Pi-native footer — TPS/TTFT inline after `↓` (`T/s`). |
+| [`@everyx/pi-compact`](./packages/pi-compact/README.md) | Compact tool output — hide completed tool cards, keep a one-line dock above the editor. |
 | [`@everyx/pi-read-doc`](./packages/pi-read-doc/README.md) | Enhanced read — office docs (Word/Excel/PowerPoint/PDF) via anydoc → markdown, OCR for scanned pages (Firecrawl or local rapidocr, your choice). |
 
 ## Layout
 
-- `packages/*` — one package per directory; the five pi extensions each carry a `pi.extensions` entry (pi-ui is a library, not an extension). Each ships its own `README` with the npm package.
+- `packages/*` — one package per directory; the six pi extensions each carry a `pi.extensions` entry (pi-ui is a library, not an extension). Each ships its own `README` with the npm package.
 - Shared tooling lives at the root only — biome, TypeScript (one root `tsconfig.json` checking `packages/**`), husky, lint-staged. Packages never duplicate dev tooling.
 - pi dependency versions are declared once in the `catalog:` section of `pnpm-workspace.yaml`; every package references them with `catalog:` in its `peerDependencies`.
 

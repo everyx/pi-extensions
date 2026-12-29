@@ -1,0 +1,39 @@
+{
+	"name": "@everyx/pi-compact",
+	"version": "0.1.0",
+	"description": "Compact tool output for pi TUI — hide completed tool cards, keep a one-line dock above the editor",
+	"keywords": [
+		"pi-package"
+	],
+	"license": "MIT",
+	"publishConfig": {
+		"access": "public"
+	},
+	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/everyx/pi-extensions"
+	},
+	"scripts": {
+		"test": "tsx --test test/*.test.ts",
+		"preview": "tsx preview.ts"
+	},
+	"files": [
+		"*.ts",
+		"README.md",
+		"README.zh.md"
+	],
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "catalog:",
+		"@earendil-works/pi-tui": "catalog:"
+	},
+	"dependencies": {
+		"@everyx/pi-ui": "workspace:*"
+	},
+	"homepage": "https://github.com/everyx/pi-extensions/tree/master/packages/pi-compact"
+}

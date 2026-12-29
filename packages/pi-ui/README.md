@@ -14,5 +14,6 @@ Packages import per-module deep paths: `@everyx/pi-ui/card.js` (note: published 
 | `width.js` | width safety — `safeTitle`, `clipTail`, `capPlain`, `structRow`, `fitMetaRow`, `normalizeMeta` |
 | `context.js` | context-stash helpers (stash large payloads out of LLM context) |
 | `preview-runtime.js` | dev-only preview runtime (storybook) |
+| `compact.js` | shared compact-mode flag (`getCompactEnabled` / `setCompactEnabled`, `Symbol.for`-backed) |
 
 Design intent and requirements: [`SPEC.md`](SPEC.md).
