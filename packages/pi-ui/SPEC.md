@@ -21,6 +21,7 @@ pi 扩展的共享原语库，两族：**视图**（数据驱动卡片——工�
 | `ticker.ts` | 共享动画时钟（多订阅最小间隔聚合） | ticker / TickerHandle |
 | `widget.ts` | 前台状态指示器（Agents 条、进度 meta、idle / queued 行） | StatusWidget / **counterParts**（计数词汇单源）等 |
 | `card.ts` / `view.ts` | 视图族：卡片积木 + createToolView 声明工厂 | 见各自文件 |
+| `compact.ts` | 共享 compact 开关：`globalThis[Symbol.for("@everyx/pi-ui:compact")]` 背书的进程级布尔，`getCompactEnabled()` / `setCompactEnabled()`；pi-compact 唯一写方，消费者只读 | `getCompactEnabled` / `setCompactEnabled` |
 | `preview-runtime.ts` | **dev-only** storybook 运行时：主题深加载 hack + 框架 shell 模拟（生产代码禁止导入） | createPreviewRuntime |
 
 无 index 桶文件——按模块深路径导入，树摇友好且职责自明。
